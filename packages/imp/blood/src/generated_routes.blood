@@ -1,4 +1,4 @@
-namespace bloodlet
+namespace imp
 
 // Default stub replaced during `nuxt build` when `server/api/*.blood` or `server/routes/*.blood` exist.
 pub fn dispatch_generated_native_route(

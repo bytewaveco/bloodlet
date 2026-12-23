@@ -1,4 +1,4 @@
-namespace bloodlet
+namespace imp
 
 priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
     match (try std.sys.Fs.remove(path)) {
@@ -91,26 +91,26 @@ priv fn run_server() needs {
 } {
     std.sys.Process.ignore_sigpipe()
 
-    let manifest_path: str = match std.sys.Env.var("BLOODLET_MANIFEST") {
+    let manifest_path: str = match std.sys.Env.var("IMP_MANIFEST") {
         .Some(p) => p,
         .None => std.sys.Env.var("BLOOD_MANIFEST") ?? "blood/manifest.json",
     }
     let host_str: str = std.sys.Env.var("HOST") ?? "127.0.0.1"
     let port_str: str = std.sys.Env.var("PORT") ?? "3000"
-    let workers_str: str = match std.sys.Env.var("BLOODLET_WORKERS") {
+    let workers_str: str = match std.sys.Env.var("IMP_WORKERS") {
         .Some(w) => w,
         .None => std.sys.Env.var("BLOOD_WORKERS") ?? "1",
     }
     let port: u16 = parse_port_strict(port_str)?
     let worker_count: u64 = resolve_worker_count(workers_str)
     if worker_count > 1u64 {
-        std.sys.Stdio.eprintln("bloodlet: memory storage is local to each worker. For shared data, configure a nitro.kv mount with driver fs-lite.")
+        std.sys.Stdio.eprintln("imp: memory storage is local to each worker. For shared data, configure a nitro.kv mount with driver fs-lite.")
     }
     let addr_bits: u32 = parse_ipv4_bits_strict(host_str)?
-    let reuse_port: bool = env_flag("BLOODLET_REUSEPORT")
-    let drain_ms: u64 = std.num.clamp(parse_u64_or(std.sys.Env.var("BLOODLET_DRAIN_MS") ?? "5000", 5000u64), 100u64, 60_000u64)
-    let req_timeout_ms: u64 = std.num.clamp(parse_u64_or(std.sys.Env.var("BLOODLET_REQUEST_TIMEOUT_MS") ?? "60000", 60_000u64), 1000u64, 600_000u64)
-    let startup_timeout_ms: u64 = std.num.clamp(parse_u64_or(std.sys.Env.var("BLOODLET_WORKER_STARTUP_MS") ?? "15000", 15_000u64), 1000u64, 120_000u64)
+    let reuse_port: bool = env_flag("IMP_REUSEPORT")
+    let drain_ms: u64 = std.num.clamp(parse_u64_or(std.sys.Env.var("IMP_DRAIN_MS") ?? "5000", 5000u64), 100u64, 60_000u64)
+    let req_timeout_ms: u64 = std.num.clamp(parse_u64_or(std.sys.Env.var("IMP_REQUEST_TIMEOUT_MS") ?? "60000", 60_000u64), 1000u64, 600_000u64)
+    let startup_timeout_ms: u64 = std.num.clamp(parse_u64_or(std.sys.Env.var("IMP_WORKER_STARTUP_MS") ?? "15000", 15_000u64), 1000u64, 120_000u64)
 
     let manifest_text: str = std.sys.Fs.read_text(manifest_path)?
     let manifest: Manifest = parse_manifest_at(manifest_text, manifest_path)?
@@ -118,7 +118,7 @@ priv fn run_server() needs {
     let static_aliases: Map<str, str> = build_static_aliases(static_files)
 
     let pid: u32 = std.sys.Process.pid()
-    let sock_path: str = "/tmp/bloodlet-${pid}.sock"
+    let sock_path: str = "/tmp/imp-${pid}.sock"
     remove_file_quiet(sock_path)
     let uds_listener: std.os.Fd = std.sys.Unix.listen(sock_path, 32i32)?
     defer {
@@ -127,7 +127,7 @@ priv fn run_server() needs {
     }
     std.sys.Net.set_nonblocking(uds_listener, true)?
 
-    let worker_bin: str = match std.sys.Env.var("BLOODLET_WORKER_BIN") {
+    let worker_bin: str = match std.sys.Env.var("IMP_WORKER_BIN") {
         .Some(b) => b,
         .None => std.sys.Env.var("BLOOD_WORKER_BIN") ?? manifest.node_bin.clone(),
     }
@@ -137,9 +137,9 @@ priv fn run_server() needs {
         worker_entry: manifest.worker_entry.clone(),
         sock_path: sock_path.clone(),
         worker_count,
-        enable_metrics: env_flag("BLOODLET_METRICS"),
-        enable_access_log: env_flag("BLOODLET_ACCESS_LOG"),
-        trust_proxy: env_flag("BLOODLET_TRUST_PROXY"),
+        enable_metrics: env_flag("IMP_METRICS"),
+        enable_access_log: env_flag("IMP_ACCESS_LOG"),
+        trust_proxy: env_flag("IMP_TRUST_PROXY"),
         drain_timeout_ns: drain_ms * 1_000_000u64,
         request_timeout_ns: req_timeout_ms * 1_000_000u64,
         worker_startup_timeout_ns: startup_timeout_ms * 1_000_000u64,
@@ -206,15 +206,15 @@ pub fn main() -> u8 {
                 0u8
             } catch {
                 std.sys.IoError { path, .. } => {
-                    std.sys.Stdio.eprintln("bloodlet: I/O error (${path})")
+                    std.sys.Stdio.eprintln("imp: I/O error (${path})")
                     1u8
                 },
                 std.Malformed { at } => {
-                    std.sys.Stdio.eprintln("bloodlet: malformed input at byte ${at}")
+                    std.sys.Stdio.eprintln("imp: malformed input at byte ${at}")
                     1u8
                 },
                 std.json.Bad { at, expected, .. } => {
-                    std.sys.Stdio.eprintln("bloodlet: manifest JSON error at byte ${at} (expected ${expected})")
+                    std.sys.Stdio.eprintln("imp: manifest JSON error at byte ${at} (expected ${expected})")
                     1u8
                 },
             }

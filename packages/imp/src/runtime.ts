@@ -21,7 +21,7 @@ let _rootStorage: Storage | undefined
 function createAssetsDriver(files: Record<string, string>) {
   const norm = (k: string) => k.replace(/^:+/, '').replace(/:/g, '/')
   return {
-    name: 'bloodlet-assets',
+    name: 'imp-assets',
     hasItem(key: string) {
       return Object.prototype.hasOwnProperty.call(files, norm(key))
     },
@@ -551,7 +551,7 @@ export function startBloodScheduledTasks(scheduled: Record<string, string | stri
   const entries = Object.entries(scheduled || {})
   if (entries.length === 0 || process.env.TEST) return () => {}
   // In multi-worker pools, only worker 0 runs scheduled cron tasks so jobs never fire N times
-  if (process.env.BLOODLET_WORKER_ID && process.env.BLOODLET_WORKER_ID !== '0') {
+  if (process.env.IMP_WORKER_ID && process.env.IMP_WORKER_ID !== '0') {
     return () => {}
   }
 
@@ -567,7 +567,7 @@ export function startBloodScheduledTasks(scheduled: Record<string, string | stri
       const names = Array.isArray(taskNames) ? taskNames : [taskNames]
       for (const name of names) {
         runTask(name, { payload: { scheduledTime: now.getTime() } }).catch((err) => {
-          console.error(`[bloodlet] scheduled task "${name}" failed:`, err)
+          console.error(`[imp] scheduled task "${name}" failed:`, err)
         })
       }
     }

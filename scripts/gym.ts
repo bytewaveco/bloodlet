@@ -72,7 +72,7 @@ async function runConformanceFor(builder: BuilderId, proxyTargetUrl: string): Pr
     `Built [${builder}] in ${(metrics.buildMs / 1000).toFixed(2)}s (${(metrics.outputBytes / 1024 / 1024).toFixed(2)} MB)`,
   )
 
-  const server = await startBuiltServer(builder, builder === 'blood' ? { BLOODLET_METRICS: '1' } : {})
+  const server = await startBuiltServer(builder, builder === 'blood' ? { IMP_METRICS: '1' } : {})
   console.log(`Started [${builder}] (${server.mode}) at ${server.baseUrl} in ${server.coldStartMs.toFixed(0)}ms`)
 
   try {

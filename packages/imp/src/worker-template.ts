@@ -12,10 +12,10 @@ import { fileURLToPath } from 'node:url'
 const SOCK_PATH = process.argv[2]
 const WORKER_ID = Number.parseInt(process.argv[3] || '0', 10) || 0
 if (!SOCK_PATH) {
-  process.stderr.write('bloodlet-worker: missing Unix socket path argument\\n')
+  process.stderr.write('imp-worker: missing Unix socket path argument\\n')
   process.exit(1)
 }
-process.env.BLOODLET_WORKER_ID = String(WORKER_ID)
+process.env.IMP_WORKER_ID = String(WORKER_ID)
 
 // ---------------------------------------------------------------------------
 // Fast Buffered Response shim (installed before importing server/index.mjs)
@@ -35,7 +35,7 @@ function isFastBody(body) {
   )
 }
 
-class BloodletResponse {
+class ImpResponse {
   constructor(body, init) {
     if (!isFastBody(body)) {
       return new NativeResponse(body, init)
@@ -69,11 +69,11 @@ class BloodletResponse {
       headers = new Headers(init.headers)
       if (!headers.has('content-type')) headers.set('content-type', 'application/json')
     }
-    return new BloodletResponse(body, init ? { ...init, headers } : { headers })
+    return new ImpResponse(body, init ? { ...init, headers } : { headers })
   }
 
   static redirect(url, status = 302) {
-    return new BloodletResponse(null, { status, headers: { location: String(url) } })
+    return new ImpResponse(null, { status, headers: { location: String(url) } })
   }
 
   static error() {
@@ -193,7 +193,7 @@ class BloodletResponse {
   clone() {
     if (this._native) return this._native.clone()
     const h = this._headers ? new Headers(this._headers) : this._initHeaders
-    return new BloodletResponse(this._body, {
+    return new ImpResponse(this._body, {
       status: this._status,
       statusText: this._statusText,
       headers: h,
@@ -201,9 +201,9 @@ class BloodletResponse {
   }
 }
 
-Object.setPrototypeOf(BloodletResponse, NativeResponse)
-Object.setPrototypeOf(BloodletResponse.prototype, NativeResponse.prototype)
-globalThis.Response = BloodletResponse
+Object.setPrototypeOf(ImpResponse, NativeResponse)
+Object.setPrototypeOf(ImpResponse.prototype, NativeResponse.prototype)
+globalThis.Response = ImpResponse
 
 const BASE_URL = ${JSON.stringify(normalizedBase)}
 const _dir = dirname(fileURLToPath(import.meta.url))
@@ -474,7 +474,7 @@ function serializeFastResponseHeaders(res, stripContentEncoding = false) {
 }
 
 async function emitWebResponse(reqId, method, webRes, isProxy = false) {
-  // Fast zero-stream path for buffered BloodletResponse (covers Vue SSR documents, JSON, HTML, binary!)
+  // Fast zero-stream path for buffered ImpResponse (covers Vue SSR documents, JSON, HTML, binary!)
   if (webRes && webRes.__bloodFast && !webRes._native) {
     const rawHeaders = serializeFastResponseHeaders(webRes, isProxy)
     const body = method === 'HEAD' ? null : webRes._body
@@ -1134,7 +1134,7 @@ socket.on('data', (chunk) => {
         rxq.consume(5)
         handleCancel(reqId)
       } else {
-        process.stderr.write('bloodlet-worker: unknown IPC frame kind ' + kind + '\\n')
+        process.stderr.write('imp-worker: unknown IPC frame kind ' + kind + '\\n')
         process.exit(1)
       }
     }

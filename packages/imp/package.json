@@ -1,13 +1,13 @@
 {
-  "name": "bloodlet",
+  "name": "imp",
   "version": "0.1.0",
   "description": "Native Blood HTTP/1.1 + WebSocket server engine for Nuxt 5.",
   "license": "MIT",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/bytewaveco/bloodlet.git",
-    "directory": "packages/bloodlet"
+    "url": "https://github.com/bytewaveco/imp.git",
+    "directory": "packages/imp"
   },
   "exports": {
     ".": {

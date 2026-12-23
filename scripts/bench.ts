@@ -55,7 +55,7 @@ const SCENARIOS: BenchScenario[] = [
   { name: 'Cached API (/api/cached)', path: '/api/cached', expectBodySubstr: '"hits":' },
   { name: 'Dynamic SSR (/)', path: '/', expectBodySubstr: 'Nuxt 5 Gym Home' },
   { name: 'SSR Isolation (/isolation)', path: '/isolation', headers: { 'x-gym-user': 'bench' }, expectBodySubstr: 'bench' },
-  { name: 'Native .blood (/api/native-ping)', path: '/api/native-ping', expectBodySubstr: 'bloodlet-native', onlyBuilder: 'blood' },
+  { name: 'Native .blood (/api/native-ping)', path: '/api/native-ping', expectBodySubstr: 'imp-native', onlyBuilder: 'blood' },
 ]
 
 const CONCURRENCY = Number(process.env.BENCH_CONCURRENCY || 20)

@@ -12,7 +12,7 @@ apt-get install -y --no-install-recommends clang-19 lld-19 libc6-dev git ca-cert
 export PATH="/usr/lib/llvm-19/bin:$PATH"
 ```
 
-A build without native routes can instead use `BLOODLET_SERVER_BIN` pointing to a compatible executable built with `pnpm build:blood`. Keep this override out of the deployed environment so the launcher uses the bundled executable.
+A build without native routes can instead use `IMP_SERVER_BIN` pointing to a compatible executable built with `pnpm build:blood`. Keep this override out of the deployed environment so the launcher uses the bundled executable.
 
 ## Environment variables
 
@@ -20,16 +20,16 @@ A build without native routes can instead use `BLOODLET_SERVER_BIN` pointing to 
 | --- | --- | --- |
 | `HOST` | `127.0.0.1` | Bind IPv4 address (`0.0.0.0` for all interfaces) |
 | `PORT` | `3000` | Listen port (`0`–`65535`) |
-| `BLOODLET_MANIFEST` | `blood/manifest.json` | Path to build manifest (auto-set by `.output/server/start.mjs`) |
-| `BLOODLET_WORKERS` | `1` | JS worker pool size (`1`–`16`, or `auto` for CPU core count) |
-| `BLOODLET_WORKER_BIN` | `node` | Path to the Node.js binary used for workers |
-| `BLOODLET_REUSEPORT` | `0` | Set `1` to enable `SO_REUSEPORT` on the TCP listener |
-| `BLOODLET_METRICS` | `0` | Set `1` to expose Prometheus metrics at `GET /_bloodlet/metrics` |
-| `BLOODLET_ACCESS_LOG` | `0` | Set `1` to emit JSON-escaped access logs on stderr |
-| `BLOODLET_TRUST_PROXY` | `0` | Set `1` to preserve incoming `X-Forwarded-*`, `X-Real-IP`, and `Forwarded` headers (stripped by default) |
-| `BLOODLET_DRAIN_MS` | `5000` | Graceful `SIGTERM`/`SIGINT` drain deadline in milliseconds |
-| `BLOODLET_REQUEST_TIMEOUT_MS` | `60000` | Per-request worker timeout in milliseconds (`504 Gateway Timeout`) |
-| `BLOODLET_WORKER_STARTUP_MS` | `15000` | Startup handshake deadline per worker in milliseconds |
+| `IMP_MANIFEST` | `blood/manifest.json` | Path to build manifest (auto-set by `.output/server/start.mjs`) |
+| `IMP_WORKERS` | `1` | JS worker pool size (`1`–`16`, or `auto` for CPU core count) |
+| `IMP_WORKER_BIN` | `node` | Path to the Node.js binary used for workers |
+| `IMP_REUSEPORT` | `0` | Set `1` to enable `SO_REUSEPORT` on the TCP listener |
+| `IMP_METRICS` | `0` | Set `1` to expose Prometheus metrics at `GET /_imp/metrics` |
+| `IMP_ACCESS_LOG` | `0` | Set `1` to emit JSON-escaped access logs on stderr |
+| `IMP_TRUST_PROXY` | `0` | Set `1` to preserve incoming `X-Forwarded-*`, `X-Real-IP`, and `Forwarded` headers (stripped by default) |
+| `IMP_DRAIN_MS` | `5000` | Graceful `SIGTERM`/`SIGINT` drain deadline in milliseconds |
+| `IMP_REQUEST_TIMEOUT_MS` | `60000` | Per-request worker timeout in milliseconds (`504 Gateway Timeout`) |
+| `IMP_WORKER_STARTUP_MS` | `15000` | Startup handshake deadline per worker in milliseconds |
 | `NUXT_*` | — | Standard Nuxt `runtimeConfig` overrides (forwarded to workers) |
 
 ## Relocatable `.output/`
@@ -43,18 +43,18 @@ node .output/server/start.mjs
 or directly via the native binary:
 
 ```sh
-BLOODLET_MANIFEST=.output/blood/manifest.json .output/server/bloodlet
+IMP_MANIFEST=.output/blood/manifest.json .output/server/imp
 ```
 
 ## Shared storage
 
-Each Node worker has its own memory store, including the default cache. A restart drops that worker's in-memory state. Bloodlet prints a reminder when starting more than one worker.
+Each Node worker has its own memory store, including the default cache. A restart drops that worker's in-memory state. Imp prints a reminder when starting more than one worker.
 
 For read-after-write consistency on one host, configure the mounts used by your handlers in `nuxt.config.ts`. The following example shares `useStorage('data')` between workers.
 
 ```ts
 export default defineNuxtConfig({
-  server: { builder: 'bloodlet' },
+  server: { builder: 'imp' },
   nitro: {
     kv: {
       data: { driver: 'fs-lite', base: '.data/data' },
@@ -77,6 +77,6 @@ Relative paths resolve from the server's working directory at runtime. For conta
 
 ## Preset policy
 
-Bloodlet targets long-lived native server hosts only. If `nitro.preset` or `NITRO_PRESET` is set to any serverless/edge target (such as `cloudflare-pages`, `vercel`, `netlify`, or `aws-lambda`), the build fails loudly with an explicit diagnostic rather than emulating that runtime.
+Imp targets long-lived native server hosts only. If `nitro.preset` or `NITRO_PRESET` is set to any serverless/edge target (such as `cloudflare-pages`, `vercel`, `netlify`, or `aws-lambda`), the build fails loudly with an explicit diagnostic rather than emulating that runtime.
 
 Supported built-in `nitro.storage` / `nitro.kv` drivers are `memory` and `fs` / `fs-lite`. Unsupported external drivers fail loudly at build time.

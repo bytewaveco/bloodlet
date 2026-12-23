@@ -1,4 +1,4 @@
-namespace bloodlet
+namespace imp
 
 priv const MAX_PRELOAD_BYTES: u64 = 1_048_576u64
 priv const MIN_GZIP_BYTES: u64 = 256u64

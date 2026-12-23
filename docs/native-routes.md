@@ -1,6 +1,6 @@
 # Opt-in Native `.blood` Endpoints
 
-Bloodlet lets you write hot-path endpoints directly in [Blood](https://github.com/anomalyco/blood) alongside your normal TypeScript `server/` handlers.
+Imp lets you write hot-path endpoints directly in [Blood](https://github.com/anomalyco/blood) alongside your normal TypeScript `server/` handlers.
 
 ## File routing
 
@@ -22,11 +22,11 @@ Each `.blood` route file exports `pub fn handle(req: NativeRequest) -> NativeRes
 pub fn handle(req: NativeRequest) -> NativeResponse {
     let id: str = req.param("id") ?? "missing"
     let res: NativeResponse = NativeResponse.json(200u16, "{\"id\":\"${id}\",\"native\":true}")
-    NativeResponse.with_header(move res, "x-bloodlet-native", "1")
+    NativeResponse.with_header(move res, "x-imp-native", "1")
 }
 ```
 
-Each route compiles in its own Blood namespace. Two routes can declare helpers with the same name. You can use `NativeRequest` and `NativeResponse` directly or qualify them with `bloodlet.`.
+Each route compiles in its own Blood namespace. Two routes can declare helpers with the same name. You can use `NativeRequest` and `NativeResponse` directly or qualify them with `imp.`.
 
 ### `NativeRequest`
 - `req.method: http.Method`
@@ -46,6 +46,6 @@ Headers are validated against CRLF/NUL injection and reserved framing headers (`
 
 ## Build & `nuxt dev` behavior
 
-- During `nuxt build`, Bloodlet stages `generated_routes.blood` in `.nuxt/bloodlet-native-build/` (keeping `packages/bloodlet/blood/src/` untouched), compiles `.output/server/bloodlet` with `blood build --opt 3 --lto thin`, and emits `.nuxt/types/bloodlet-routes.d.ts` augmenting `nuxt/server`'s `ServerRoutes`.
-- During `nuxt dev`, Bloodlet warns if `.blood` routes are present since native `.blood` handlers are compiled into the production binary rather than executed inside Vite's dev server.
+- During `nuxt build`, Imp stages `generated_routes.blood` in `.nuxt/imp-native-build/` (keeping `packages/imp/blood/src/` untouched), compiles `.output/server/imp` with `blood build --opt 3 --lto thin`, and emits `.nuxt/types/imp-routes.d.ts` augmenting `nuxt/server`'s `ServerRoutes`.
+- During `nuxt dev`, Imp warns if `.blood` routes are present since native `.blood` handlers are compiled into the production binary rather than executed inside Vite's dev server.
 - Note that native `.blood` endpoints execute directly inside the Blood reactor before Node.js workers, so JS `server/middleware/*` does not run in front of `.blood` routes.

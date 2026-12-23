@@ -7,7 +7,7 @@ function resolveBuilder(name: string) {
     case 'vite':
       return 'vite'
     case 'blood':
-      return 'bloodlet'
+      return 'imp'
     default:
       return name
   }

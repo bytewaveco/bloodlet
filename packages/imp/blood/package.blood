@@ -1,6 +1,6 @@
 Package {
-    name: "bloodlet"
-    entry: "bloodlet.main"
+    name: "imp"
+    entry: "imp.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

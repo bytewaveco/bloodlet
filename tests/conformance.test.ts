@@ -450,7 +450,7 @@ describe(`Nuxt 5 Server Conformance [${BUILDER}]`, () => {
     it('parses multipart/form-data file uploads on POST /api/upload', async () => {
       const form = new FormData()
       form.append('label', 'avatar-upload')
-      form.append('file', new Blob(['bloodlet-multipart-payload-ok'], { type: 'text/plain' }), 'note.txt')
+      form.append('file', new Blob(['imp-multipart-payload-ok'], { type: 'text/plain' }), 'note.txt')
 
       const res = await req('/api/upload', {
         method: 'POST',
@@ -460,8 +460,8 @@ describe(`Nuxt 5 Server Conformance [${BUILDER}]`, () => {
       expect(await res.json()).toEqual({
         label: 'avatar-upload',
         filename: 'note.txt',
-        size: 'bloodlet-multipart-payload-ok'.length,
-        preview: 'bloodlet-multipart-payload-ok',
+        size: 'imp-multipart-payload-ok'.length,
+        preview: 'imp-multipart-payload-ok',
       })
     })
 
@@ -488,17 +488,17 @@ describe(`Nuxt 5 Server Conformance [${BUILDER}]`, () => {
       const full = await rawGet('/large-asset.bin')
       expect(full.status).toBe(200)
       expect(full.body.length).toBe(expectedTotal)
-      expect(full.body.subarray(0, 28).toString('utf8')).toBe('BLOODLET-LARGE-STREAM-ASSET-')
+      expect(full.body.subarray(0, 28).toString('utf8')).toBe('IMP-LARGE-FILE-STREAM-ASSET-')
 
       const partial = await rawGet('/large-asset.bin', { range: 'bytes=1048576-1048607' })
       expect(partial.status).toBe(206)
       expect(partial.body.length).toBe(32)
       expect(String(partial.headers['content-range'] || '')).toBe(`bytes 1048576-1048607/${expectedTotal}`)
-      expect(partial.body.toString('utf8')).toBe('BLOODLET-LARGE-STREAM-ASSET-0123')
+      expect(partial.body.toString('utf8')).toBe('IMP-LARGE-FILE-STREAM-ASSET-0123')
     })
   })
 
-  describe.runIf(BUILDER === 'blood')('13. Bloodlet Native Features', () => {
+  describe.runIf(BUILDER === 'blood')('13. Imp Native Features', () => {
     it('preserves native helper names in literals and isolates same-named helpers', async () => {
       const res = await req('/api/native-label')
       expect(res.status).toBe(200)
@@ -521,29 +521,29 @@ describe(`Nuxt 5 Server Conformance [${BUILDER}]`, () => {
       expect(res.status).toBe(200)
       expect(await res.json()).toEqual({
         ok: true,
-        engine: 'bloodlet-native',
+        engine: 'imp-native',
       })
     })
 
     it('serves dynamic native .blood endpoint GET /api/native-items/[id] with custom headers', async () => {
       const res = await req('/api/native-items/77')
       expect(res.status).toBe(200)
-      expect(res.headers.get('x-bloodlet-native')).toBe('1')
+      expect(res.headers.get('x-imp-native')).toBe('1')
       expect(await res.json()).toEqual({
         id: '77',
         native: true,
       })
     })
 
-    it('exposes Prometheus metrics on /_bloodlet/metrics when enabled', async () => {
-      const res = await req('/_bloodlet/metrics')
+    it('exposes Prometheus metrics on /_imp/metrics when enabled', async () => {
+      const res = await req('/_imp/metrics')
       expect(res.status).toBe(200)
       expect(res.headers.get('content-type') || '').toContain('text/plain')
       const body = await res.text()
-      expect(body).toContain('bloodlet_requests_total')
-      expect(body).toContain('bloodlet_native_hits_total')
-      expect(body).toContain('bloodlet_worker_restarts_total')
-      expect(body).toContain('bloodlet_workers 1')
+      expect(body).toContain('imp_requests_total')
+      expect(body).toContain('imp_native_hits_total')
+      expect(body).toContain('imp_worker_restarts_total')
+      expect(body).toContain('imp_workers 1')
     })
   })
 
@@ -687,7 +687,7 @@ describe(`Nuxt 5 Server Conformance [${BUILDER}]`, () => {
       const json = await res.json()
       expect(json.host).toContain('127.0.0.1:')
       if (BUILDER === 'blood') {
-        // Default BLOODLET_TRUST_PROXY=0 strips untrusted X-Forwarded-For!
+        // Default IMP_TRUST_PROXY=0 strips untrusted X-Forwarded-For!
         expect(json.xff).toBeNull()
       }
 

@@ -1,13 +1,13 @@
 {
-  "name": "bloodlet-workspace",
+  "name": "imp-workspace",
   "private": true,
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "build:pkg": "pnpm --filter bloodlet build",
-    "build:blood": "cd packages/bloodlet/blood && blood pkg fetch && blood build --opt 3 --lto thin -o bloodlet",
-    "test:blood": "cd packages/bloodlet/blood && blood pkg fetch && blood check && blood lint src/main.blood src/manifest.blood src/native_routes.blood src/generated_routes.blood src/server.blood src/server_tests.blood && blood test",
-    "pack:local": "pnpm --filter bloodlet pack --pack-destination results",
+    "build:pkg": "pnpm --filter imp build",
+    "build:blood": "cd packages/imp/blood && blood pkg fetch && blood build --opt 3 --lto thin -o imp",
+    "test:blood": "cd packages/imp/blood && blood pkg fetch && blood check && blood lint src/main.blood src/manifest.blood src/native_routes.blood src/generated_routes.blood src/server.blood src/server_tests.blood && blood test",
+    "pack:local": "pnpm --filter imp pack --pack-destination results",
     "test:consumer": "tsx scripts/verify-consumer.ts",
     "test:extras": "tsx scripts/verify-extras.ts",
     "gym": "tsx scripts/gym.ts",

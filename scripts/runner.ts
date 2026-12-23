@@ -18,7 +18,7 @@ export async function ensureLargeFixtureAsset(): Promise<string> {
     if (st && st.size === LARGE_ASSET_BYTES) return filePath
   }
   await mkdir(publicDir, { recursive: true })
-  const pattern = Buffer.from('BLOODLET-LARGE-STREAM-ASSET-0123456789abcdef-64-BYTE-BLOCK-LINE\n')
+  const pattern = Buffer.from('IMP-LARGE-FILE-STREAM-ASSET-0123456789abcdef-64-BYTE-BLOCK-LINE\n')
   const buf = Buffer.allocUnsafe(LARGE_ASSET_BYTES)
   for (let off = 0; off < LARGE_ASSET_BYTES; off += pattern.length) {
     pattern.copy(buf, off, 0, Math.min(pattern.length, LARGE_ASSET_BYTES - off))
@@ -162,12 +162,12 @@ export async function startBuiltServer(
   let args: string[] = [resolve(outputDir, 'server/index.mjs')]
   let mode = 'node'
 
-  const bundledBloodBin = resolve(outputDir, 'server/bloodlet')
+  const bundledBloodBin = resolve(outputDir, 'server/imp')
   if (builder === 'blood') {
     if (!existsSync(bundledBloodBin)) throw new Error(`Missing built binary: ${bundledBloodBin}`)
     cmd = bundledBloodBin
     args = []
-    mode = 'bloodlet'
+    mode = 'imp'
   }
 
   const start = performance.now()
@@ -181,7 +181,7 @@ export async function startBuiltServer(
       NITRO_PORT: String(port),
       NITRO_HOST: host,
       NUXT_GYM_SECRET: 'override-secret',
-      BLOODLET_MANIFEST: resolve(outputDir, 'blood/manifest.json'),
+      IMP_MANIFEST: resolve(outputDir, 'blood/manifest.json'),
       ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],

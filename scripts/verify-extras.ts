@@ -34,7 +34,7 @@ async function verifyUnsupportedPresetGuard() {
 }
 
 async function verifyNuxtDevMode() {
-  console.log('2. Verifying `nuxt dev` with server.builder: bloodlet...')
+  console.log('2. Verifying `nuxt dev` with server.builder: imp...')
   const port = await getFreePort()
   const baseUrl = `http://127.0.0.1:${port}`
   let logs = ''
@@ -125,12 +125,12 @@ async function verifyNuxtGenerateAndStandaloneStart() {
 
   const prerenderedHtmlPath = resolve(genOutDir, 'public/prerendered/index.html')
   const startScriptPath = resolve(genOutDir, 'server/start.mjs')
-  const bundledBinPath = resolve(genOutDir, 'server/bloodlet')
+  const bundledBinPath = resolve(genOutDir, 'server/imp')
   if (!existsSync(prerenderedHtmlPath)) {
     throw new Error(`Expected prerendered HTML at ${prerenderedHtmlPath}`)
   }
   if (!existsSync(startScriptPath) || !existsSync(bundledBinPath)) {
-    throw new Error(`Expected self-contained start.mjs and bloodlet binary in ${genOutDir}/server/`)
+    throw new Error(`Expected self-contained start.mjs and imp binary in ${genOutDir}/server/`)
   }
   const htmlDisk = await readFile(prerenderedHtmlPath, 'utf8')
   if (!htmlDisk.includes('Prerendered Gym Page')) {
@@ -177,10 +177,10 @@ async function verifyNuxtGenerateAndStandaloneStart() {
       throw new Error('Standalone start.mjs did not serve prerendered HTML')
     }
     const nativePing = await (await fetch(`${baseUrl}/api/native-ping`)).json()
-    if (!nativePing.ok || nativePing.engine !== 'bloodlet-native') {
+    if (!nativePing.ok || nativePing.engine !== 'imp-native') {
       throw new Error(`Unexpected /api/native-ping from standalone bundle: ${JSON.stringify(nativePing)}`)
     }
-    console.log('   ✓ `nuxt generate` emitted static output + self-contained `start.mjs` & `bloodlet` binary.')
+    console.log('   ✓ `nuxt generate` emitted static output + self-contained `start.mjs` & `imp` binary.')
   } finally {
     child.kill('SIGTERM')
     await new Promise<void>((r) => {
@@ -204,8 +204,8 @@ async function verifyWorkerCrashSupervision() {
   }
 
   const server = await startBuiltServer('blood', {
-    BLOODLET_WORKERS: '1',
-    BLOODLET_METRICS: '1',
+    IMP_WORKERS: '1',
+    IMP_METRICS: '1',
   })
   try {
     const r1 = await (await fetch(`${server.baseUrl}/api/worker-pid`)).json()
@@ -214,7 +214,7 @@ async function verifyWorkerCrashSupervision() {
       throw new Error(`Invalid initial worker PID: ${JSON.stringify(r1)}`)
     }
 
-    // Hard-kill the JS worker behind Bloodlet's back!
+    // Hard-kill the JS worker behind Imp's back!
     process.kill(pid1, 'SIGKILL')
 
     let pid2 = pid1
@@ -237,9 +237,9 @@ async function verifyWorkerCrashSupervision() {
       throw new Error(`Worker did not respawn after SIGKILL (still ${pid1})`)
     }
 
-    const metricsText = await (await fetch(`${server.baseUrl}/_bloodlet/metrics`)).text()
-    if (!metricsText.includes('bloodlet_worker_restarts_total 1')) {
-      throw new Error(`Expected bloodlet_worker_restarts_total 1 in metrics, got:\n${metricsText}`)
+    const metricsText = await (await fetch(`${server.baseUrl}/_imp/metrics`)).text()
+    if (!metricsText.includes('imp_worker_restarts_total 1')) {
+      throw new Error(`Expected imp_worker_restarts_total 1 in metrics, got:\n${metricsText}`)
     }
     console.log(`   ✓ Worker crashed (PID ${pid1}) and auto-respawned cleanly (PID ${pid2}, restarts=1).`)
   } finally {
@@ -248,10 +248,10 @@ async function verifyWorkerCrashSupervision() {
 }
 
 async function verifyMultiWorkerPool() {
-  console.log('5. Verifying multi-worker pool (BLOODLET_WORKERS=2)...')
+  console.log('5. Verifying multi-worker pool (IMP_WORKERS=2)...')
   const server = await startBuiltServer('blood', {
-    BLOODLET_WORKERS: '2',
-    BLOODLET_METRICS: '1',
+    IMP_WORKERS: '2',
+    IMP_METRICS: '1',
   })
   try {
     const pids = new Set<number>()
@@ -262,9 +262,9 @@ async function verifyMultiWorkerPool() {
     if (pids.size < 2) {
       throw new Error(`Expected 2 distinct worker PIDs, saw: ${Array.from(pids).join(', ')}`)
     }
-    const metricsText = await (await fetch(`${server.baseUrl}/_bloodlet/metrics`)).text()
-    if (!metricsText.includes('bloodlet_workers 2')) {
-      throw new Error(`Expected bloodlet_workers 2 in metrics, got:\n${metricsText}`)
+    const metricsText = await (await fetch(`${server.baseUrl}/_imp/metrics`)).text()
+    if (!metricsText.includes('imp_workers 2')) {
+      throw new Error(`Expected imp_workers 2 in metrics, got:\n${metricsText}`)
     }
     // Keep one request in flight. Sequential short requests should use the idle worker.
     const stream = await fetch(`${server.baseUrl}/api/sse-cancel`)
@@ -305,7 +305,7 @@ async function verifyMultiWorkerPool() {
 async function verifyRelocatableOutput() {
   console.log('6. Verifying relocatable `.output/` bundle (moved to a fresh temp directory)...')
   const srcOut = outputDirFor('blood')
-  const tmpBase = await mkdtemp(join(tmpdir(), 'bloodlet-reloc-'))
+  const tmpBase = await mkdtemp(join(tmpdir(), 'imp-reloc-'))
   const movedOut = join(tmpBase, 'relocated-output')
   await cp(srcOut, movedOut, { recursive: true })
 
@@ -347,16 +347,16 @@ async function verifyRelocatableOutput() {
 }
 
 async function verifyTrustProxyFlag() {
-  console.log('7. Verifying BLOODLET_TRUST_PROXY=1 preserves X-Forwarded-For (while default strips)...')
-  const server = await startBuiltServer('blood', { BLOODLET_TRUST_PROXY: '1' })
+  console.log('7. Verifying IMP_TRUST_PROXY=1 preserves X-Forwarded-For (while default strips)...')
+  const server = await startBuiltServer('blood', { IMP_TRUST_PROXY: '1' })
   try {
     const res = await (await fetch(`${server.baseUrl}/api/proxy-check`, {
       headers: { 'x-forwarded-for': '203.0.113.42' },
     })).json()
     if (res.xff !== '203.0.113.42') {
-      throw new Error(`Expected X-Forwarded-For preserved with BLOODLET_TRUST_PROXY=1, got ${JSON.stringify(res)}`)
+      throw new Error(`Expected X-Forwarded-For preserved with IMP_TRUST_PROXY=1, got ${JSON.stringify(res)}`)
     }
-    console.log('   ✓ BLOODLET_TRUST_PROXY=1 preserved X-Forwarded-For cleanly.')
+    console.log('   ✓ IMP_TRUST_PROXY=1 preserved X-Forwarded-For cleanly.')
   } finally {
     await server.stop()
   }
@@ -364,7 +364,7 @@ async function verifyTrustProxyFlag() {
 
 async function verifyCrashingWorkerFailsFast() {
   console.log('8. Verifying crashing worker exits non-zero fast (no startup hang)...')
-  const tmpBase = await mkdtemp(join(tmpdir(), 'bloodlet-crash-'))
+  const tmpBase = await mkdtemp(join(tmpdir(), 'imp-crash-'))
   const brokenWorker = join(tmpBase, 'broken-worker.mjs')
   const brokenManifest = join(tmpBase, 'manifest.json')
   await writeFile(brokenWorker, "throw new Error('simulated plugin boot failure')\n", 'utf8')
@@ -381,22 +381,22 @@ async function verifyCrashingWorkerFailsFast() {
     }),
     'utf8',
   )
-  const bin = resolve(ROOT_DIR, 'packages/bloodlet/blood/bloodlet')
+  const bin = resolve(ROOT_DIR, 'packages/imp/blood/imp')
   const port = await getFreePort()
   const start = performance.now()
   const res = await runCommand(bin, [], {
     env: {
       PORT: String(port),
       HOST: '127.0.0.1',
-      BLOODLET_MANIFEST: brokenManifest,
-      BLOODLET_WORKER_STARTUP_MS: '5000',
+      IMP_MANIFEST: brokenManifest,
+      IMP_WORKER_STARTUP_MS: '5000',
     },
     quiet: true,
   })
   const elapsedMs = performance.now() - start
   await rm(tmpBase, { recursive: true, force: true })
   if (res.code === 0) {
-    throw new Error('Expected bloodlet to exit non-zero when worker crashes on boot!')
+    throw new Error('Expected imp to exit non-zero when worker crashes on boot!')
   }
   if (elapsedMs > 4000) {
     throw new Error(`Expected fast exit (<4s), took ${elapsedMs.toFixed(0)}ms`)
@@ -406,13 +406,13 @@ async function verifyCrashingWorkerFailsFast() {
 
 async function verifyCompiledPackageExports() {
   console.log('9. Verifying compiled dist/*.js package exports load cleanly...')
-  const distIndex = resolve(ROOT_DIR, 'packages/bloodlet/dist/index.js')
-  const distRuntime = resolve(ROOT_DIR, 'packages/bloodlet/dist/runtime.js')
+  const distIndex = resolve(ROOT_DIR, 'packages/imp/dist/index.js')
+  const distRuntime = resolve(ROOT_DIR, 'packages/imp/dist/runtime.js')
   if (!existsSync(distIndex) || !existsSync(distRuntime)) {
-    throw new Error('Missing compiled packages/bloodlet/dist/*.js — run `pnpm build:pkg` first!')
+    throw new Error('Missing compiled packages/imp/dist/*.js — run `pnpm build:pkg` first!')
   }
   const mod = await import(distIndex)
-  if (mod.meta?.engine?.name !== 'bloodlet' || typeof mod.bundle !== 'function') {
+  if (mod.meta?.engine?.name !== 'imp' || typeof mod.bundle !== 'function') {
     throw new Error(`Unexpected dist/index.js exports: ${Object.keys(mod).join(', ')}`)
   }
   console.log('   ✓ Compiled dist/index.js & dist/runtime.js verified.')
@@ -428,7 +428,7 @@ async function main() {
   await verifyTrustProxyFlag()
   await verifyCrashingWorkerFailsFast()
   await verifyCompiledPackageExports()
-  console.log('\nAll 9 extra Bloodlet / Nuxt 5 parity, security & resilience checks passed!')
+  console.log('\nAll 9 extra Imp / Nuxt 5 parity, security & resilience checks passed!')
 }
 
 main().catch((err) => {

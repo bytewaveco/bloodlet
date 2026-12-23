@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 430" width="820" height="430" role="img" aria-labelledby="title desc">
-  <title id="title">Bloodlet vs Nitro v3 Throughput Benchmarks</title>
-  <desc id="desc">Horizontal bar chart comparing requests per second on Apple Silicon (3 client threads, c=60, 2500ms, interleaved A/B and B/A, 0 errors). Static: Bloodlet 155.1k vs Nitro 40.7k (3.8x). SWR Cached API: Bloodlet 156.6k vs Nitro 48.3k (3.2x). Native .blood endpoint: Bloodlet 157.3k. Unmodified TS JSON API: Bloodlet 125.9k vs Nitro 100.7k (1.25x). Dynamic Vue SSR: Bloodlet 11.1k vs Nitro 8.7k (1.28x).</desc>
+  <title id="title">Imp vs Nitro v3 Throughput Benchmarks</title>
+  <desc id="desc">Horizontal bar chart comparing requests per second on Apple Silicon (3 client threads, c=60, 2500ms, interleaved A/B and B/A, 0 errors). Static: Imp 155.1k vs Nitro 40.7k (3.8x). SWR Cached API: Imp 156.6k vs Nitro 48.3k (3.2x). Native .blood endpoint: Imp 157.3k. Unmodified TS JSON API: Imp 125.9k vs Nitro 100.7k (1.25x). Dynamic Vue SSR: Imp 11.1k vs Nitro 8.7k (1.28x).</desc>
   <style>
     svg {
       --bg: #ffffff;
@@ -56,8 +56,8 @@
   <text class="sub" x="28" y="55">Apple Silicon · Node v24.22 · Blood 0.0.19 · 3 client threads · c=60 · interleaved A/B + B/A · 0 errors</text>
 
   <!-- Legend -->
-  <rect x="576" y="25" width="12" height="12" rx="3" fill="var(--blood)"/>
-  <text class="sub" x="594" y="35">Bloodlet (2p)</text>
+  <rect x="608" y="25" width="12" height="12" rx="3" fill="var(--blood)"/>
+  <text class="sub" x="626" y="35">Imp (2p)</text>
   <rect x="692" y="25" width="12" height="12" rx="3" fill="var(--nitro)"/>
   <text class="sub" x="710" y="35">Nitro v3 (1p)</text>
 
@@ -92,7 +92,7 @@
   <text class="row-path mono" x="28" y="220">/api/native-ping</text>
   <rect x="210" y="190" width="414" height="15" rx="4" fill="var(--blood-native)"/>
   <text class="val" x="632" y="202">157.3k r/s</text>
-  <text class="val-muted" x="210" y="220">zero JS · zero IPC (Bloodlet only)</text>
+  <text class="val-muted" x="210" y="220">zero JS · zero IPC (Imp only)</text>
   <rect class="badge-bg" x="738" y="194" width="56" height="22" rx="11"/>
   <text class="badge" x="766" y="209" text-anchor="middle">native</text>
 
@@ -125,7 +125,7 @@
   <text class="stat-k" x="236" y="378">RSS TREE (LOADED)</text>
   <text class="stat-v" x="236" y="399">325–326 MB <tspan class="sub" font-weight="400">vs 365–527 MB</tspan></text>
 
-  <text class="stat-k" x="486" y="378">BLOODLET SELF RSS</text>
+  <text class="stat-k" x="486" y="378">IMP SELF RSS</text>
   <text class="stat-v" x="486" y="399">4.5 → 13.5 MB</text>
 
   <text class="stat-k" x="668" y="378">COLD START</text>

@@ -1,5 +1,5 @@
 priv fn label() -> str {
-    "bloodlet-native"
+    "imp-native"
 }
 
 pub fn handle(_req: NativeRequest) -> NativeResponse {

@@ -1,4 +1,4 @@
-namespace bloodlet
+namespace imp
 
 pub struct NativeRequest {
     pub method: http.Method,

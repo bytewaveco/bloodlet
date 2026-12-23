@@ -1,4 +1,4 @@
-namespace bloodlet
+namespace imp
 
 priv const TOKEN_LISTENER: u64 = 1u64
 priv const TOKEN_SIGNAL: u64 = 2u64
@@ -355,14 +355,14 @@ pub fn boot_initial_workers(
     while ready_count < opts.worker_count {
         let now: u64 = std.sys.Clock.now()
         if now >= deadline {
-            std.sys.Stdio.eprintln("bloodlet: timed out waiting for worker(s) to initialize")
+            std.sys.Stdio.eprintln("imp: timed out waiting for worker(s) to initialize")
             fail std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: opts.worker_entry.clone() }
         }
 
         // Check if any unready worker exited early (e.g. plugin boot throw)
         for wi in 0u64..opts.worker_count {
             if slots[wi].fd.is_none() && check_child_exited(mut slots[wi].child) {
-                std.sys.Stdio.eprintln("bloodlet: worker ${wi} exited during startup")
+                std.sys.Stdio.eprintln("imp: worker ${wi} exited during startup")
                 fail std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, path: opts.worker_entry.clone() }
             }
         }
@@ -683,21 +683,21 @@ priv fn write_simple_error_wire(mut tx: std.bytes.Bytes, status: u16, msg: str) 
 
 priv fn write_metrics_wire(mut tx: std.bytes.Bytes, m: ServerMetrics, worker_count: u64, close: bool) {
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
-    body.push_str("# TYPE bloodlet_requests_total counter\nbloodlet_requests_total ")
+    body.push_str("# TYPE imp_requests_total counter\nimp_requests_total ")
     body.push_u64(m.requests_total)
-    body.push_str("\n# TYPE bloodlet_static_hits_total counter\nbloodlet_static_hits_total ")
+    body.push_str("\n# TYPE imp_static_hits_total counter\nimp_static_hits_total ")
     body.push_u64(m.static_hits)
-    body.push_str("\n# TYPE bloodlet_swr_hits_total counter\nbloodlet_swr_hits_total ")
+    body.push_str("\n# TYPE imp_swr_hits_total counter\nimp_swr_hits_total ")
     body.push_u64(m.swr_hits)
-    body.push_str("\n# TYPE bloodlet_native_hits_total counter\nbloodlet_native_hits_total ")
+    body.push_str("\n# TYPE imp_native_hits_total counter\nimp_native_hits_total ")
     body.push_u64(m.native_hits)
-    body.push_str("\n# TYPE bloodlet_worker_requests_total counter\nbloodlet_worker_requests_total ")
+    body.push_str("\n# TYPE imp_worker_requests_total counter\nimp_worker_requests_total ")
     body.push_u64(m.worker_requests)
-    body.push_str("\n# TYPE bloodlet_worker_restarts_total counter\nbloodlet_worker_restarts_total ")
+    body.push_str("\n# TYPE imp_worker_restarts_total counter\nimp_worker_restarts_total ")
     body.push_u64(m.worker_restarts)
-    body.push_str("\n# TYPE bloodlet_workers gauge\nbloodlet_workers ")
+    body.push_str("\n# TYPE imp_workers gauge\nimp_workers ")
     body.push_u64(worker_count)
-    body.push_str("\n# TYPE bloodlet_active_clients gauge\nbloodlet_active_clients ")
+    body.push_str("\n# TYPE imp_active_clients gauge\nimp_active_clients ")
     body.push_u64(m.active_clients)
     body.push_str("\n")
 
@@ -2240,7 +2240,7 @@ priv fn process_client_rx(
         }
 
         // 1. Built-in Prometheus metrics endpoint when enabled
-        if opts.enable_metrics && is_get && path_str == "/_bloodlet/metrics" {
+        if opts.enable_metrics && is_get && path_str == "/_imp/metrics" {
             write_metrics_wire(mut slot.tx, metrics, num_workers, !keep_alive)
             slot.rx_off = next_off
             slot.rx_off = compact_bytes(mut slot.rx, slot.rx_off)
@@ -2373,7 +2373,7 @@ priv fn process_client_rx(
             }
         }
 
-        // Enforce BLOODLET_TRUST_PROXY (strip untrusted X-Forwarded-* / Forwarded when false)
+        // Enforce IMP_TRUST_PROXY (strip untrusted X-Forwarded-* / Forwarded when false)
         let stripped_proxy: bool = false
         let fwd_headers_buf: Vec<u8> = if opts.trust_proxy {
             []

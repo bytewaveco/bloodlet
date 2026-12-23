@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 490" width="820" height="490" role="img" aria-labelledby="title desc">
-  <title id="title">How Bloodlet serves a Nuxt 5 request</title>
-  <desc id="desc">Incoming HTTP and WebSocket traffic hits the native Bloodlet binary first. Static assets, route rules, SWR cache hits, and opt-in .blood endpoints return directly from native code with zero JavaScript. Dynamic SSR, TypeScript server handlers, reverse proxy rules, and WebSocket hooks are multiplexed over binary AF_UNIX to a supervised pool of Node.js workers.</desc>
+  <title id="title">How Imp serves a Nuxt 5 request</title>
+  <desc id="desc">Incoming HTTP and WebSocket traffic hits the native Imp binary first. Static assets, route rules, SWR cache hits, and opt-in .blood endpoints return directly from native code with zero JavaScript. Dynamic SSR, TypeScript server handlers, reverse proxy rules, and WebSocket hooks are multiplexed over binary AF_UNIX to a supervised pool of Node.js workers.</desc>
   <style>
     svg {
       --card: #ffffff;
@@ -83,9 +83,9 @@
 
   <path class="wire-accent" d="M410,72 L410,104" marker-end="url(#arrow-accent)"/>
 
-  <!-- Bloodlet Native Edge Zone -->
+  <!-- Imp Native Edge Zone -->
   <rect class="zone-blood" x="28" y="108" width="764" height="196" rx="16"/>
-  <text class="tag crimson" x="50" y="133">BLOODLET NATIVE BINARY · ~1 MB · KQUEUE / EPOLL · ZERO JS ON FAST PATH</text>
+  <text class="tag crimson" x="50" y="133">IMP NATIVE BINARY · ~1 MB · KQUEUE / EPOLL · ZERO JS ON FAST PATH</text>
 
   <!-- Card 1: Static & Route Rules -->
   <rect class="card" x="50" y="148" width="224" height="134" rx="12" filter="url(#shadow)"/>
@@ -122,7 +122,7 @@
 
   <!-- Node.js Worker Pool Zone -->
   <rect class="zone-js" x="28" y="354" width="764" height="122" rx="16"/>
-  <text class="tag emerald" x="50" y="379">SUPERVISED NODE.JS WORKER POOL · AUTO-RESPAWN · BLOODLET_WORKERS=1|N|AUTO</text>
+  <text class="tag emerald" x="50" y="379">SUPERVISED NODE.JS WORKER POOL · AUTO-RESPAWN · IMP_WORKERS=1|N|AUTO</text>
 
   <rect class="card" x="50" y="394" width="348" height="66" rx="12" filter="url(#shadow)"/>
   <text class="title" x="70" y="421">Vue SSR &amp; Nuxt 5 Renderer</text>

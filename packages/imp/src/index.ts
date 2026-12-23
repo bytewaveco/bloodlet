@@ -26,9 +26,9 @@ const RUNTIME_PATH = existsSync(resolve(SELF_DIR, 'runtime.js'))
     : resolve(SELF_DIR, 'runtime.ts')
 const H3_PATH = fileURLToPath(import.meta.resolve('h3'))
 const BLOOD_PKG_DIR = resolve(PACKAGE_DIR, 'blood')
-const DEFAULT_BLOOD_BIN = resolve(BLOOD_PKG_DIR, 'bloodlet')
+const DEFAULT_BLOOD_BIN = resolve(BLOOD_PKG_DIR, 'imp')
 
-const SUPPORTED_PRESETS = new Set(['', 'node', 'node-server', 'blood', 'bloodlet', 'blood-native'])
+const SUPPORTED_PRESETS = new Set(['', 'node', 'node-server', 'blood', 'imp', 'blood-native'])
 const SUPPORTED_STORAGE_DRIVERS = new Set(['memory', 'fs', 'fs-lite', 'fslite'])
 
 const BROTLI_MIN_BYTES = 256
@@ -53,7 +53,7 @@ export const meta: NuxtServerBuilderMeta = {
   contract: 1,
   serverApis: ['nuxt'],
   engine: {
-    name: 'bloodlet',
+    name: 'imp',
     major: 1,
   },
   serverBuild: 'environment',
@@ -80,8 +80,8 @@ function assertSupportedPreset(nuxt: Nuxt): void {
     .toLowerCase()
   if (!SUPPORTED_PRESETS.has(configured)) {
     throw new Error(
-      `[bloodlet] Unsupported deployment preset "${configured}". ` +
-        `bloodlet targets long-lived native server hosts (node/bloodlet) and does not emulate serverless/edge presets. ` +
+      `[imp] Unsupported deployment preset "${configured}". ` +
+        `imp targets long-lived native server hosts (node/imp) and does not emulate serverless/edge presets. ` +
         `Remove \`nitro.preset\` (or set \`server.builder: 'nitro'\`) to use "${configured}".`,
     )
   }
@@ -262,15 +262,15 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
-const bin = process.env.BLOODLET_SERVER_BIN || resolve(serverDir, 'bloodlet')
-const manifest = process.env.BLOODLET_MANIFEST || resolve(serverDir, '../blood/manifest.json')
+const bin = process.env.IMP_SERVER_BIN || resolve(serverDir, 'imp')
+const manifest = process.env.IMP_MANIFEST || resolve(serverDir, '../blood/manifest.json')
 
 const child = spawn(bin, [], {
   stdio: 'inherit',
   env: {
     ...process.env,
-    BLOODLET_MANIFEST: manifest,
-    BLOODLET_WORKER_BIN: process.env.BLOODLET_WORKER_BIN || process.execPath,
+    IMP_MANIFEST: manifest,
+    IMP_WORKER_BIN: process.env.IMP_WORKER_BIN || process.execPath,
   },
 })
 
@@ -413,7 +413,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
     assertNoNativeShadowing(nativeBloodRoutes, discoveredTsRoutes)
     if (nuxt.options.dev) {
       console.warn(
-        `[bloodlet] Found ${nativeBloodRoutes.length} native .blood endpoint(s). ` +
+        `[imp] Found ${nativeBloodRoutes.length} native .blood endpoint(s). ` +
           `Native .blood routes are compiled during \`nuxt build\` and are not executed by the Vite dev server.`,
       )
     }
@@ -458,7 +458,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
     const driverLow = driver.toLowerCase()
     if (!SUPPORTED_STORAGE_DRIVERS.has(driverLow)) {
       throw new Error(
-        `[bloodlet] Unsupported storage driver "${driver}" for mount "${base}". ` +
+        `[imp] Unsupported storage driver "${driver}" for mount "${base}". ` +
           `Supported built-in drivers are "memory" and "fs"/"fs-lite".`,
       )
     }
@@ -484,7 +484,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
 
   // Bypass Nuxt's Vue-app ImpoundPlugin strictly in the server environment
   nuxt.options.vite.plugins.unshift({
-    name: 'bloodlet:resolve-server-files',
+    name: 'imp:resolve-server-files',
     enforce: 'pre',
     applyToEnvironment: (env: any) => env?.config?.consumer === 'server',
     resolveId: {
@@ -542,7 +542,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
   // Auto-import exports from `server/utils/*` into server files (handles multi-line imports & `$` names)
   if (utilExports.length > 0) {
     nuxt.options.vite.plugins.push({
-      name: 'bloodlet:server-utils-autoimport',
+      name: 'imp:server-utils-autoimport',
       enforce: 'pre',
       applyToEnvironment: (env: any) => env?.config?.consumer === 'server',
       transform(code: string, id: string) {
@@ -577,7 +577,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
   const isDev = Boolean(nuxt.options.dev)
 
   nuxt.options.vite.plugins.push({
-    name: 'bloodlet:runtime-bridge',
+    name: 'imp:runtime-bridge',
     enforce: 'post',
     applyToEnvironment: (env: any) => env?.config?.consumer === 'server',
     resolveId(id: string) {
@@ -1138,7 +1138,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
       const anchor3 = 'export default { fetch }'
       if (!mCreateFetch || !code.includes(anchor3)) {
         throw new Error(
-          `[bloodlet] Incompatible @nuxt/vite-server server-handler.mjs layout (${id}): expected "export const fetch = createFetchHandler(...)" and "${anchor3}".`,
+          `[imp] Incompatible @nuxt/vite-server server-handler.mjs layout (${id}): expected "export const fetch = createFetchHandler(...)" and "${anchor3}".`,
         )
       }
       const [fullCreateFetch, rendererExpr, matchRulesExpr, baseUrlExpr] = mCreateFetch
@@ -1190,7 +1190,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
   const bloodDir = resolve(outputDir, 'blood')
   const workerEntry = resolve(serverOutDir, 'worker.mjs')
   const startEntry = resolve(serverOutDir, 'start.mjs')
-  const bundledBinary = resolve(serverOutDir, 'bloodlet')
+  const bundledBinary = resolve(serverOutDir, 'imp')
 
   nuxt.hook('build:done', async () => {
     await mkdir(bloodDir, { recursive: true })
@@ -1209,15 +1209,15 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
     const publicFiles = rawPublicFiles.filter((f) => !f.endsWith('.br'))
     await precompressPublicBrotli(publicDir, publicFiles)
 
-    const configuredBin = process.env.BLOODLET_SERVER_BIN || process.env.BLOOD_SERVER_BIN
+    const configuredBin = process.env.IMP_SERVER_BIN || process.env.BLOOD_SERVER_BIN
     const sourceBin = configuredBin || DEFAULT_BLOOD_BIN
     if (nativeBloodRoutes.length === 0 && (configuredBin || existsSync(sourceBin))) {
-      if (!existsSync(sourceBin)) throw new Error(`[bloodlet] Configured binary not found: ${sourceBin}`)
+      if (!existsSync(sourceBin)) throw new Error(`[imp] Configured binary not found: ${sourceBin}`)
       await copyFile(sourceBin, bundledBinary)
     } else {
       await compileNativeBloodBinary({
         bloodPkgDir: BLOOD_PKG_DIR,
-        stagingDir: resolve(nuxt.options.buildDir, 'bloodlet-native-build'),
+        stagingDir: resolve(nuxt.options.buildDir, 'imp-native-build'),
         outBinary: bundledBinary,
         routes: nativeBloodRoutes,
       })
@@ -1227,14 +1227,14 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
     // Relocatable manifest: all paths are relative to `<outputDir>/blood/manifest.json`!
     const manifest = {
       schemaVersion: 2,
-      engine: 'bloodlet',
+      engine: 'imp',
       baseURL: nuxt.options.app.baseURL || '/',
       ssr: nuxt.options.ssr !== false,
       publicDir: '../public',
       ssrEntry: '../server/index.mjs',
       workerEntry: '../server/worker.mjs',
       startEntry: '../server/start.mjs',
-      bloodBinary: '../server/bloodlet',
+      bloodBinary: '../server/imp',
       nodeBin: 'node',
       routeRules: nuxt.options.routeRules || {},
       publicFiles,
