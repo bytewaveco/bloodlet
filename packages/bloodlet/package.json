@@ -1,7 +1,7 @@
 {
   "name": "bloodlet",
   "version": "0.1.0",
-  "description": "Native Blood HTTP/1.1 + WebSocket server engine for Nuxt 5 — an experimental, MIT-licensed homage to Nuxt, Nitro, and Blood.",
+  "description": "Native Blood HTTP/1.1 + WebSocket server engine for Nuxt 5.",
   "license": "MIT",
   "type": "module",
   "repository": {

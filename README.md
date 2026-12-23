@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/bloodlet.svg" alt="Bloodlet" width="380">
+<img src="assets/header.png" alt="Bloodlet" width="380">
 
 **A native [Blood](https://github.com/anomalyco/blood) HTTP/1.1 + WebSocket server engine for Nuxt 5.**
 
@@ -11,7 +11,7 @@
 <br>
 
 > [!NOTE]
-> **Experimental project.** Built by **Bytewave** in homage to [Nuxt](https://nuxt.com), [Nitro](https://nitro.build), and [Blood](https://github.com/anomalyco/blood). Blood is pre-alpha (`0.0.19`), and Bloodlet targets long-lived native server hosts rather than serverless/edge presets.
+> **Experimental.** Built by **Bytewave** on [Blood](https://github.com/anomalyco/blood) (`0.0.19`, pre-alpha). Targets long-lived native server hosts rather than serverless or edge presets.
 
 Nuxt 5 decouples the server engine behind `server.builder`. Bloodlet drops a **~1 MB native Blood binary** in front of a supervised pool of thin Node.js workers — serving static assets, route rules, SWR cache hits, and WebSocket framing natively while keeping your Vue SSR and TypeScript `server/` handlers untouched.
 
