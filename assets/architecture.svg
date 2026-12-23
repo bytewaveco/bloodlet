@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 490" width="820" height="490" role="img" aria-labelledby="title desc">
+  <title id="title">How Bloodlet serves a Nuxt 5 request</title>
+  <desc id="desc">Incoming HTTP and WebSocket traffic hits the native Bloodlet binary first. Static assets, route rules, SWR cache hits, and opt-in .blood endpoints return directly from native code with zero JavaScript. Dynamic SSR, TypeScript server handlers, reverse proxy rules, and WebSocket hooks are multiplexed over binary AF_UNIX to a supervised pool of Node.js workers.</desc>
+  <style>
+    svg {
+      --card: #ffffff;
+      --stroke: #d1d9e0;
+      --text: #1f2328;
+      --muted: #59636e;
+      --line: #8c959f;
+      --zone1: #fff5f6;
+      --zone2: #fdecee;
+      --zonestroke: #f2b8c0;
+      --js1: #f2fbf6;
+      --js2: #e7f7ee;
+      --jsstroke: #a6e3c2;
+      --crimson: #dc1f3a;
+      --emerald: #0d9f61;
+      --blue: #0969da;
+      --shadow: 0.06;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --card: #161b22;
+        --stroke: #30363d;
+        --text: #e6edf3;
+        --muted: #9198a1;
+        --line: #6e7681;
+        --zone1: #231216;
+        --zone2: #291318;
+        --zonestroke: #6d2431;
+        --js1: #0f2119;
+        --js2: #12281e;
+        --jsstroke: #21593f;
+        --crimson: #ff4d67;
+        --emerald: #34d399;
+        --blue: #79c0ff;
+        --shadow: 0;
+      }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: var(--text); }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+    .tag { font-size: 10.5px; font-weight: 700; letter-spacing: 1.1px; }
+    .title { font-size: 15px; font-weight: 600; }
+    .sub { font-size: 12px; fill: var(--muted); }
+    .pill { font-size: 11px; font-weight: 600; fill: var(--muted); }
+    .card { fill: var(--card); stroke: var(--stroke); stroke-width: 1; }
+    .zone-blood { fill: url(#bloodBg); stroke: var(--zonestroke); stroke-width: 1; }
+    .zone-js { fill: url(#jsBg); stroke: var(--jsstroke); stroke-width: 1; }
+    .wire { stroke: var(--line); stroke-width: 1.5; fill: none; }
+    .wire-accent { stroke: var(--crimson); stroke-width: 1.6; fill: none; }
+    .head { stroke: var(--line); stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .head-accent { stroke: var(--crimson); stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .shadow { flood-color: #1f2328; flood-opacity: var(--shadow); }
+    .z1 { stop-color: var(--zone1); } .z2 { stop-color: var(--zone2); }
+    .j1 { stop-color: var(--js1); } .j2 { stop-color: var(--js2); }
+    text.crimson { fill: var(--crimson); }
+    text.emerald { fill: var(--emerald); }
+    text.blue { fill: var(--blue); }
+  </style>
+  <defs>
+    <filter id="shadow" x="-5%" y="-10%" width="110%" height="130%">
+      <feDropShadow class="shadow" dx="0" dy="1" stdDeviation="2"/>
+    </filter>
+    <linearGradient id="bloodBg" x1="0" y1="0" x2="1" y2="1">
+      <stop class="z1" offset="0"/><stop class="z2" offset="1"/>
+    </linearGradient>
+    <linearGradient id="jsBg" x1="0" y1="0" x2="1" y2="1">
+      <stop class="j1" offset="0"/><stop class="j2" offset="1"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path class="head" d="M1,1 L9,5 L1,9"/>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path class="head-accent" d="M1,1 L9,5 L1,9"/>
+    </marker>
+  </defs>
+
+  <!-- Incoming traffic -->
+  <rect class="card" x="250" y="14" width="320" height="58" rx="12" filter="url(#shadow)"/>
+  <text class="tag blue" x="272" y="37">CLIENT TRAFFIC</text>
+  <text class="title" x="272" y="58">HTTP/1.1 Keep-Alive &amp; WebSockets</text>
+
+  <path class="wire-accent" d="M410,72 L410,104" marker-end="url(#arrow-accent)"/>
+
+  <!-- Bloodlet Native Edge Zone -->
+  <rect class="zone-blood" x="28" y="108" width="764" height="196" rx="16"/>
+  <text class="tag crimson" x="50" y="133">BLOODLET NATIVE BINARY · ~1 MB · KQUEUE / EPOLL · ZERO JS ON FAST PATH</text>
+
+  <!-- Card 1: Static & Route Rules -->
+  <rect class="card" x="50" y="148" width="224" height="134" rx="12" filter="url(#shadow)"/>
+  <text class="tag crimson" x="68" y="174">1 · STATIC &amp; RULES</text>
+  <text class="title" x="68" y="198">Wire-Ready Assets</text>
+  <text class="sub" x="68" y="220">Brotli, Gzip, ETag/304, Range</text>
+  <text class="sub" x="68" y="238">64 KiB disk streaming &gt;1 MiB</text>
+  <text class="sub" x="68" y="256">Redirects, CORS, headers</text>
+
+  <path class="wire" d="M274,215 L294,215" marker-end="url(#arrow)"/>
+
+  <!-- Card 2: Native SWR Cache -->
+  <rect class="card" x="298" y="148" width="224" height="134" rx="12" filter="url(#shadow)"/>
+  <text class="tag crimson" x="316" y="174">2 · SWR CACHE</text>
+  <text class="title" x="316" y="198">Background Refresh</text>
+  <text class="sub" x="316" y="220">Pre-encoded RAM wire hits</text>
+  <text class="sub" x="316" y="238">RFC 9111 cookie/auth bypass</text>
+  <text class="sub" x="316" y="256">Byte-bounded eviction</text>
+
+  <path class="wire" d="M522,215 L542,215" marker-end="url(#arrow)"/>
+
+  <!-- Card 3: Native .blood routes -->
+  <rect class="card" x="546" y="148" width="224" height="134" rx="12" filter="url(#shadow)"/>
+  <text class="tag crimson" x="564" y="174">3 · OPT-IN NATIVE</text>
+  <text class="title mono" x="564" y="198">server/**/*.blood</text>
+  <text class="sub" x="564" y="220">Compiled into the binary</text>
+  <text class="sub" x="564" y="238">Zero JS, zero IPC overhead</text>
+  <text class="sub" x="564" y="256">Dynamic :params &amp; headers</text>
+
+  <!-- Binary AF_UNIX Bridge -->
+  <path class="wire" d="M410,304 L410,350" marker-end="url(#arrow)"/>
+  <rect class="card" x="202" y="314" width="416" height="24" rx="12"/>
+  <text class="pill mono" x="410" y="330" text-anchor="middle">multiplexed binary AF_UNIX · HTTP · Proxy · WS · Cancel</text>
+
+  <!-- Node.js Worker Pool Zone -->
+  <rect class="zone-js" x="28" y="354" width="764" height="122" rx="16"/>
+  <text class="tag emerald" x="50" y="379">SUPERVISED NODE.JS WORKER POOL · AUTO-RESPAWN · BLOODLET_WORKERS=1|N|AUTO</text>
+
+  <rect class="card" x="50" y="394" width="348" height="66" rx="12" filter="url(#shadow)"/>
+  <text class="title" x="70" y="421">Vue SSR &amp; Nuxt 5 Renderer</text>
+  <text class="sub mono" x="70" y="442">server/index.mjs · render:html · streaming</text>
+
+  <rect class="card" x="422" y="394" width="348" height="66" rx="12" filter="url(#shadow)"/>
+  <text class="title" x="442" y="421">Unmodified TS Server Handlers</text>
+  <text class="sub mono" x="442" y="442" font-size="11">api/ · middleware/ · plugins/ · tasks/ · WS</text>
+</svg>
