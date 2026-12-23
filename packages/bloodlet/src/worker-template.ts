@@ -17,6 +17,194 @@ if (!SOCK_PATH) {
 }
 process.env.BLOODLET_WORKER_ID = String(WORKER_ID)
 
+// ---------------------------------------------------------------------------
+// Fast Buffered Response shim (installed before importing server/index.mjs)
+// Avoids Undici Web Response + ReadableStream allocations for buffered bodies
+// while preserving 100% Web Response compatibility (instanceof, headers, etc.)
+// ---------------------------------------------------------------------------
+const NativeResponse = globalThis.Response
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+
+function isFastBody(body) {
+  return (
+    body === null ||
+    body === undefined ||
+    typeof body === 'string' ||
+    body instanceof Uint8Array ||
+    body instanceof ArrayBuffer
+  )
+}
+
+class BloodletResponse {
+  constructor(body, init) {
+    if (!isFastBody(body)) {
+      return new NativeResponse(body, init)
+    }
+    const status = init?.status ?? 200
+    if (status < 100 || status > 599 || (NULL_BODY_STATUSES.has(status) && body !== null && body !== undefined)) {
+      return new NativeResponse(body, init)
+    }
+    this.__bloodFast = true
+    this._body = body ?? null
+    this._status = status
+    this._statusText = init?.statusText ?? ''
+    this._initHeaders = init?.headers
+    this._headers = null
+    this._native = null
+    this._bodyUsed = false
+  }
+
+  static [Symbol.hasInstance](val) {
+    if (!val || typeof val !== 'object') return false
+    return Boolean(val.__bloodFast) || val instanceof NativeResponse
+  }
+
+  static json(data, init) {
+    const body = JSON.stringify(data)
+    if (body === undefined) throw new TypeError('Value is not JSON serializable')
+    let headers
+    if (!init?.headers) {
+      headers = { 'content-type': 'application/json' }
+    } else {
+      headers = new Headers(init.headers)
+      if (!headers.has('content-type')) headers.set('content-type', 'application/json')
+    }
+    return new BloodletResponse(body, init ? { ...init, headers } : { headers })
+  }
+
+  static redirect(url, status = 302) {
+    return new BloodletResponse(null, { status, headers: { location: String(url) } })
+  }
+
+  static error() {
+    return NativeResponse.error()
+  }
+
+  get status() {
+    return this._native ? this._native.status : this._status
+  }
+
+  get statusText() {
+    return this._native ? this._native.statusText : this._statusText
+  }
+
+  get ok() {
+    const s = this.status
+    return s >= 200 && s < 300
+  }
+
+  get type() {
+    return this._native ? this._native.type : 'default'
+  }
+
+  get url() {
+    return this._native ? this._native.url : ''
+  }
+
+  get redirected() {
+    return this._native ? this._native.redirected : false
+  }
+
+  get bodyUsed() {
+    return this._native ? this._native.bodyUsed : this._bodyUsed
+  }
+
+  get headers() {
+    if (this._native) return this._native.headers
+    if (!this._headers) {
+      this._headers = new Headers(this._initHeaders)
+      if (typeof this._body === 'string' && !this._headers.has('content-type')) {
+        this._headers.set('content-type', 'text/plain;charset=UTF-8')
+      }
+      this._initHeaders = undefined
+    }
+    return this._headers
+  }
+
+  _toNative() {
+    if (!this._native) {
+      const h = this._headers ?? this._initHeaders
+      this._native = new NativeResponse(this._body, {
+        status: this._status,
+        statusText: this._statusText,
+        headers: h,
+      })
+      this._body = undefined
+      this._headers = undefined
+      this._initHeaders = undefined
+    }
+    return this._native
+  }
+
+  get body() {
+    return this._toNative().body
+  }
+
+  async text() {
+    if (this._native) return this._native.text()
+    this._bodyUsed = true
+    const b = this._body
+    if (b === null || b === undefined) return ''
+    if (typeof b === 'string') return b
+    if (b instanceof Uint8Array) return Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('utf8')
+    if (b instanceof ArrayBuffer) return Buffer.from(b).toString('utf8')
+    return this._toNative().text()
+  }
+
+  async json() {
+    return JSON.parse(await this.text())
+  }
+
+  async arrayBuffer() {
+    if (this._native) return this._native.arrayBuffer()
+    this._bodyUsed = true
+    const b = this._body
+    if (b === null || b === undefined) return new ArrayBuffer(0)
+    if (typeof b === 'string') {
+      const buf = Buffer.from(b, 'utf8')
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+    }
+    if (b instanceof Uint8Array) {
+      return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)
+    }
+    if (b instanceof ArrayBuffer) return b.slice(0)
+    return this._toNative().arrayBuffer()
+  }
+
+  async bytes() {
+    if (this._native) return this._native.bytes()
+    this._bodyUsed = true
+    const b = this._body
+    if (b === null || b === undefined) return new Uint8Array(0)
+    if (typeof b === 'string') return new Uint8Array(Buffer.from(b, 'utf8'))
+    if (b instanceof Uint8Array) return b
+    if (b instanceof ArrayBuffer) return new Uint8Array(b)
+    return this._toNative().bytes()
+  }
+
+  blob() {
+    return this._toNative().blob()
+  }
+
+  formData() {
+    return this._toNative().formData()
+  }
+
+  clone() {
+    if (this._native) return this._native.clone()
+    const h = this._headers ? new Headers(this._headers) : this._initHeaders
+    return new BloodletResponse(this._body, {
+      status: this._status,
+      statusText: this._statusText,
+      headers: h,
+    })
+  }
+}
+
+Object.setPrototypeOf(BloodletResponse, NativeResponse)
+Object.setPrototypeOf(BloodletResponse.prototype, NativeResponse.prototype)
+globalThis.Response = BloodletResponse
+
 const BASE_URL = ${JSON.stringify(normalizedBase)}
 const _dir = dirname(fileURLToPath(import.meta.url))
 const _indexPath = resolve(_dir, 'index.mjs')
@@ -37,6 +225,7 @@ if (typeof initRuntime === 'function') {
 const socket = net.createConnection(SOCK_PATH)
 const wsPeers = new Map()
 const activeStreams = new Map()
+const cancelledQueued = new Set()
 let inFlight = 0
 let shuttingDown = false
 let drainWaiters = []
@@ -65,15 +254,8 @@ socket.on('connect', () => {
   sendHello(WORKER_ID)
 })
 
-function sanitizeRawHeaders(raw) {
-  if (!raw) return ''
-  // Defense-in-depth: strip any stray bare CR/LF inside header values
-  return raw
-}
-
 function writeFullFrame(reqId, status, rawHeaders, bodyVal) {
-  const safeHdr = sanitizeRawHeaders(rawHeaders)
-  const hdrLen = safeHdr ? Buffer.byteLength(safeHdr, 'utf8') : 0
+  const hdrLen = rawHeaders ? Buffer.byteLength(rawHeaders, 'utf8') : 0
   let bodyLen = 0
   let bodyIsStr = false
   let bodyBytes = null
@@ -99,7 +281,7 @@ function writeFullFrame(reqId, status, rawHeaders, bodyVal) {
     head.writeUInt16LE(status & 0xffff, 5)
     head.writeUInt32LE(hdrLen >>> 0, 7)
     head.writeUInt32LE(bodyLen >>> 0, 11)
-    if (hdrLen > 0) head.write(safeHdr, 15, hdrLen, 'utf8')
+    if (hdrLen > 0) head.write(rawHeaders, 15, hdrLen, 'utf8')
     socket.cork()
     socket.write(head)
     const ok = socket.write(bodyBytes)
@@ -113,7 +295,7 @@ function writeFullFrame(reqId, status, rawHeaders, bodyVal) {
   frame.writeUInt16LE(status & 0xffff, 5)
   frame.writeUInt32LE(hdrLen >>> 0, 7)
   frame.writeUInt32LE(bodyLen >>> 0, 11)
-  if (hdrLen > 0) frame.write(safeHdr, 15, hdrLen, 'utf8')
+  if (hdrLen > 0) frame.write(rawHeaders, 15, hdrLen, 'utf8')
   if (bodyLen > 0) {
     if (bodyIsStr) {
       frame.write(bodyVal, 15 + hdrLen, bodyLen, 'utf8')
@@ -240,7 +422,66 @@ function serializeWebHeaders(headers, stripContentEncoding = false) {
   return out
 }
 
+function serializeFastResponseHeaders(res, stripContentEncoding = false) {
+  if (res._headers) {
+    return serializeWebHeaders(res._headers, stripContentEncoding)
+  }
+  const initH = res._initHeaders
+  if (!initH) {
+    return typeof res._body === 'string' ? 'content-type: text/plain;charset=UTF-8\\r\\n' : ''
+  }
+  if (typeof initH.entries === 'function') {
+    let out = serializeWebHeaders(initH, stripContentEncoding)
+    if (typeof res._body === 'string' && !initH.has('content-type')) {
+      out += 'content-type: text/plain;charset=UTF-8\\r\\n'
+    }
+    return out
+  }
+  let out = ''
+  let hasCt = false
+  if (Array.isArray(initH)) {
+    for (let i = 0; i < initH.length; i++) {
+      const pair = initH[i]
+      if (!pair) continue
+      const lk = String(pair[0]).toLowerCase()
+      if (lk === 'content-length' || lk === 'transfer-encoding' || lk === 'connection' || lk === 'keep-alive' || (stripContentEncoding && lk === 'content-encoding')) continue
+      if (lk === 'content-type') hasCt = true
+      const sv = String(pair[1])
+      if (sv.includes('\\r') || sv.includes('\\n')) continue
+      out += lk + ': ' + sv + '\\r\\n'
+    }
+  } else {
+    for (const k in initH) {
+      const lk = k.toLowerCase()
+      if (lk === 'content-length' || lk === 'transfer-encoding' || lk === 'connection' || lk === 'keep-alive' || (stripContentEncoding && lk === 'content-encoding')) continue
+      if (lk === 'content-type') hasCt = true
+      const val = initH[k]
+      if (Array.isArray(val)) {
+        for (let i = 0; i < val.length; i++) {
+          const sv = String(val[i])
+          if (!sv.includes('\\r') && !sv.includes('\\n')) out += lk + ': ' + sv + '\\r\\n'
+        }
+      } else if (val !== undefined) {
+        const sv = String(val)
+        if (!sv.includes('\\r') && !sv.includes('\\n')) out += lk + ': ' + sv + '\\r\\n'
+      }
+    }
+  }
+  if (!hasCt && typeof res._body === 'string') {
+    out += 'content-type: text/plain;charset=UTF-8\\r\\n'
+  }
+  return out
+}
+
 async function emitWebResponse(reqId, method, webRes, isProxy = false) {
+  // Fast zero-stream path for buffered BloodletResponse (covers Vue SSR documents, JSON, HTML, binary!)
+  if (webRes && webRes.__bloodFast && !webRes._native) {
+    const rawHeaders = serializeFastResponseHeaders(webRes, isProxy)
+    const body = method === 'HEAD' ? null : webRes._body
+    writeFullFrame(reqId, webRes._status, rawHeaders, body)
+    return
+  }
+
   // Node fetch() transparently decompresses gzip/br/deflate bodies; strip content-encoding on proxy responses!
   const stripCe = isProxy && webRes.headers.has('content-encoding')
   const rawHeaders = serializeWebHeaders(webRes.headers, stripCe)
@@ -342,7 +583,6 @@ async function emitWebResponse(reqId, method, webRes, isProxy = false) {
         if (bytes.byteLength > 0) {
           chunks.push(bytes)
           totalBytes += bytes.byteLength
-          // Switch to true streaming if synchronous chunks exceed 256 KiB
           if (totalBytes > 262144) {
             headSent = true
             if (!writeStreamHead(reqId, webRes.status, rawHeaders)) {
@@ -375,7 +615,7 @@ async function emitWebResponse(reqId, method, webRes, isProxy = false) {
         }
       }
     }
-  } catch (err) {
+  } catch {
     if (headSent) {
       writeStreamAbort(reqId)
     } else {
@@ -434,12 +674,102 @@ function onRequestStart() {
 
 function onRequestDone() {
   if (inFlight > 0) inFlight -= 1
-  if (shuttingDown && inFlight === 0) {
+  if (shuttingDown && inFlight === 0 && ssrHead >= ssrQueue.length) {
     finishGracefulExit(0)
   }
 }
 
-function handleHttpRequest(reqId, method, target, rawHeaders, bodyBuf) {
+// ---------------------------------------------------------------------------
+// Adaptive per-turn SSR dispatch queue
+// Prevents a large coalesced AF_UNIX batch from starving async timers and
+// promise continuations while keeping API fastDispatch 100% synchronous.
+// ---------------------------------------------------------------------------
+let ssrQueue = []
+let ssrHead = 0
+let ssrDrainScheduled = false
+
+function runOneSsrRequest(reqId, method, target, rawHeaders, bodyBuf) {
+  if (cancelledQueued.delete(reqId)) {
+    onRequestDone()
+    return
+  }
+  try {
+    const headers = parseRawHeadersToWeb(rawHeaders)
+    const host = headers.get('host') || '127.0.0.1'
+    const proto = (headers.get('x-forwarded-proto') || 'http').split(',')[0].trim() || 'http'
+    const url = proto + '://' + host + target
+    const webReq = method === 'GET' || method === 'HEAD'
+      ? new Request(url, { method, headers })
+      : new Request(url, { method, headers, body: bodyBuf && bodyBuf.length > 0 ? bodyBuf : undefined })
+
+    const result = appFetch(webReq)
+    if (result && typeof result.then === 'function') {
+      result
+        .then((webRes) => emitWebResponse(reqId, method, webRes, false))
+        .catch(() => {
+          writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', 'Internal Server Error')
+        })
+        .finally(onRequestDone)
+    } else {
+      emitWebResponse(reqId, method, result, false)
+        .catch(() => {
+          writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', 'Internal Server Error')
+        })
+        .finally(onRequestDone)
+    }
+  } catch {
+    writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', 'Internal Server Error')
+    onRequestDone()
+  }
+}
+
+function drainSsrSlice() {
+  ssrDrainScheduled = false
+  const pending = ssrQueue.length - ssrHead
+  if (pending <= 0) {
+    ssrQueue = []
+    ssrHead = 0
+    return
+  }
+  // Adaptive per-turn cap: 4 at low/medium queue depth, scales gently up to 16 at extreme bursts (c=360+)
+  const cap = Math.max(4, Math.min(16, Math.ceil(pending / 8)))
+  let ran = 0
+  while (ran < cap && ssrHead < ssrQueue.length) {
+    const item = ssrQueue[ssrHead]
+    ssrQueue[ssrHead] = null
+    ssrHead += 1
+    runOneSsrRequest(item.reqId, item.method, item.target, item.rawHeaders, item.bodyBuf)
+    ran += 1
+  }
+  if (ssrHead >= ssrQueue.length) {
+    ssrQueue.length = 0
+    ssrHead = 0
+  } else {
+    if (ssrHead >= 64 && ssrHead * 2 >= ssrQueue.length) {
+      ssrQueue = ssrQueue.slice(ssrHead)
+      ssrHead = 0
+    }
+    if (!ssrDrainScheduled) {
+      ssrDrainScheduled = true
+      setImmediate(drainSsrSlice)
+    }
+  }
+}
+
+function enqueueSsrRequest(reqId, method, target, rawHeaders, bodyBuf, ssrStartedThisData) {
+  if (ssrHead >= ssrQueue.length && ssrStartedThisData < 4) {
+    runOneSsrRequest(reqId, method, target, rawHeaders, bodyBuf)
+    return true
+  }
+  ssrQueue.push({ reqId, method, target, rawHeaders, bodyBuf })
+  if (!ssrDrainScheduled) {
+    ssrDrainScheduled = true
+    setImmediate(drainSsrSlice)
+  }
+  return false
+}
+
+function handleHttpRequest(reqId, method, target, rawHeaders, bodyBuf, ssrStartedThisData) {
   onRequestStart()
   try {
     if (fastDispatch) {
@@ -458,12 +788,12 @@ function handleHttpRequest(reqId, method, target, rawHeaders, bodyBuf) {
               writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', 'Internal Server Error')
             })
             .finally(onRequestDone)
-          return
+          return false
         }
         if (res.kind === 'fast') {
           writeFullFrame(reqId, res.status, res.headers, res.body)
           onRequestDone()
-          return
+          return false
         }
         if (res.kind === 'web') {
           emitWebResponse(reqId, method, res.response, false)
@@ -471,29 +801,16 @@ function handleHttpRequest(reqId, method, target, rawHeaders, bodyBuf) {
               writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', 'Internal Server Error')
             })
             .finally(onRequestDone)
-          return
+          return false
         }
       }
     }
 
-    const headers = parseRawHeadersToWeb(rawHeaders)
-    const host = headers.get('host') || '127.0.0.1'
-    const proto = (headers.get('x-forwarded-proto') || 'http').split(',')[0].trim() || 'http'
-    const url = proto + '://' + host + target
-    const webReq = method === 'GET' || method === 'HEAD'
-      ? new Request(url, { method, headers })
-      : new Request(url, { method, headers, body: bodyBuf && bodyBuf.length > 0 ? bodyBuf : undefined })
-
-    Promise.resolve()
-      .then(() => appFetch(webReq))
-      .then((webRes) => emitWebResponse(reqId, method, webRes, false))
-      .catch(() => {
-        writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', 'Internal Server Error')
-      })
-      .finally(onRequestDone)
+    return enqueueSsrRequest(reqId, method, target, rawHeaders, bodyBuf, ssrStartedThisData)
   } catch {
     writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', 'Internal Server Error')
     onRequestDone()
+    return false
   }
 }
 
@@ -516,12 +833,17 @@ function handleProxyRequest(reqId, method, targetUrl, rawHeaders, bodyBuf) {
 
 function handleCancel(reqId) {
   const entry = activeStreams.get(reqId)
-  if (!entry) return
-  entry.cancelled = true
-  activeStreams.delete(reqId)
-  Promise.resolve()
-    .then(() => entry.reader.cancel())
-    .catch(() => {})
+  if (entry) {
+    entry.cancelled = true
+    activeStreams.delete(reqId)
+    Promise.resolve()
+      .then(() => entry.reader.cancel())
+      .catch(() => {})
+    return
+  }
+  if (ssrHead < ssrQueue.length) {
+    cancelledQueued.add(reqId)
+  }
 }
 
 function stripBaseUrl(pathname) {
@@ -747,6 +1069,7 @@ const rxq = new RxQueue()
 
 socket.on('data', (chunk) => {
   rxq.push(chunk)
+  let ssrStartedThisData = 0
   socket.cork()
   try {
     while (rxq.total >= 5) {
@@ -770,7 +1093,9 @@ socket.on('data', (chunk) => {
         const bodyBuf = rxq.takeBuffer(bodyLen)
 
         if (kind === 1) {
-          handleHttpRequest(reqId, method, target, rawHeaders, bodyBuf)
+          if (handleHttpRequest(reqId, method, target, rawHeaders, bodyBuf, ssrStartedThisData)) {
+            ssrStartedThisData += 1
+          }
         } else {
           handleProxyRequest(reqId, method, target, rawHeaders, bodyBuf)
         }
@@ -809,7 +1134,6 @@ socket.on('data', (chunk) => {
         rxq.consume(5)
         handleCancel(reqId)
       } else {
-        // Protocol desync: exit non-zero so Bloodlet supervisor respawns cleanly
         process.stderr.write('bloodlet-worker: unknown IPC frame kind ' + kind + '\\n')
         process.exit(1)
       }
@@ -832,7 +1156,7 @@ async function finishGracefulExit(code) {
 
 function beginGracefulExit(code) {
   shuttingDown = true
-  if (inFlight === 0) {
+  if (inFlight === 0 && ssrHead >= ssrQueue.length) {
     finishGracefulExit(code)
     return
   }

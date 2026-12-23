@@ -424,6 +424,30 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
     references.push({ path: relative(nuxt.options.buildDir, typesPath) })
   })
 
+  // Fix Nuxt 5 `app/pages/*.vue` vs `pages/*.vue` manifest mismatch so unrelated page
+  // chunks are not prefetched on every SSR response (matches Nitro's HTML output!).
+  nuxt.hook('build:manifest', (manifest: Record<string, any>) => {
+    if (nuxt.options.dev) return
+    const pageSources = new Set<string>()
+    const collectPages = (pages: any[] | undefined) => {
+      if (!Array.isArray(pages)) return
+      for (const p of pages) {
+        if (p?.file) {
+          pageSources.add(relative(nuxt.options.rootDir, p.file).split(sep).join('/'))
+          pageSources.add(relative(nuxt.options.srcDir, p.file).split(sep).join('/'))
+        }
+        if (p?.children?.length) collectPages(p.children)
+      }
+    }
+    collectPages((nuxt as any).apps?.default?.pages)
+    if (pageSources.size === 0) return
+    for (const chunk of Object.values(manifest)) {
+      if (chunk?.isEntry && Array.isArray(chunk.dynamicImports)) {
+        chunk.dynamicImports = chunk.dynamicImports.filter((imp: string) => !pageSources.has(imp))
+      }
+    }
+  })
+
   // Validate configured nitro.storage mounts (fail loudly on unsupported external drivers like redis!)
   const storageMounts: Array<{ base: string; driver: string; dir?: string; assets?: Record<string, string> }> = []
   const nitroOpts = (nuxt.options.nitro || {}) as Record<string, any>
@@ -587,6 +611,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `const scheduledTasks = ${JSON.stringify(scheduledTasks)}`,
         `let _stopCron = null`,
         `let _initPromise = null`,
+        `let _runtimeReady = false`,
         `export function initBloodRuntime() {`,
         `  if (_initPromise) return _initPromise`,
         `  _initPromise = (async () => {`,
@@ -594,8 +619,48 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `    registerBloodTasks({\n${taskMapEntries}\n    })`,
         `    await initBloodPlugins(plugins)`,
         `    _stopCron = startBloodScheduledTasks(scheduledTasks)`,
+        `    _runtimeReady = true`,
         `  })()`,
         `  return _initPromise`,
+        `}`,
+        `export function memoizeRouteRules(fn) {`,
+        `  const cache = new Map()`,
+        `  return function memoMatch(path, method) {`,
+        `    const key = (method || 'GET') + ':' + path`,
+        `    const hit = cache.get(key)`,
+        `    if (hit !== undefined) return hit`,
+        `    const val = fn(path, method)`,
+        `    if (cache.size < 2048) cache.set(key, val)`,
+        `    return val`,
+        `  }`,
+        `}`,
+        `export function memoizeRendererOpts(opts) {`,
+        `  try { bridgeBloodServerHooks(opts?.hooks?.()) } catch {}`,
+        `  if (opts && typeof opts.getRouteRules === 'function') {`,
+        `    const rawGet = opts.getRouteRules`,
+        `    const cache = new Map()`,
+        `    opts.getRouteRules = (event) => {`,
+        `      const key = (event.req?.method || 'GET') + ':' + event.url.pathname`,
+        `      const hit = cache.get(key)`,
+        `      if (hit !== undefined) return hit`,
+        `      const val = rawGet(event)`,
+        `      if (cache.size < 2048) cache.set(key, val)`,
+        `      return val`,
+        `    }`,
+        `  }`,
+        `  if (opts && typeof opts.matchRouteRules === 'function') {`,
+        `    const rawMatch = opts.matchRouteRules`,
+        `    const cache = new Map()`,
+        `    opts.matchRouteRules = (path, event) => {`,
+        `      const key = (event?.req?.method || 'GET') + ':' + path`,
+        `      const hit = cache.get(key)`,
+        `      if (hit !== undefined) return hit`,
+        `      const val = rawMatch(path, event)`,
+        `      if (cache.size < 2048) cache.set(key, val)`,
+        `      return val`,
+        `    }`,
+        `  }`,
+        `  return opts`,
         `}`,
         `export async function shutdownBloodRuntime() {`,
         `  if (_stopCron) { _stopCron(); _stopCron = null }`,
@@ -869,17 +934,80 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `}`,
         `function fastResultToWebResponse(fast) {`,
         `  if (fast.kind === 'web') return fast.response`,
-        `  const h = new Headers()`,
+        `  const pairs = []`,
         `  if (fast.headers) {`,
-        `    for (const line of fast.headers.split('\\r\\n')) {`,
+        `    const lines = fast.headers.split('\\r\\n')`,
+        `    for (let i = 0; i < lines.length; i++) {`,
+        `      const line = lines[i]`,
         `      const c = line.indexOf(':')`,
-        `      if (c > 0) h.append(line.slice(0, c).trim(), line.slice(c + 1).trim())`,
+        `      if (c > 0) pairs.push([line.slice(0, c).trim(), line.slice(c + 1).trim()])`,
         `    }`,
         `  }`,
-        `  return new Response(fast.body === '' ? null : fast.body, { status: fast.status, headers: h })`,
+        `  return new Response(fast.body === '' ? null : fast.body, { status: fast.status, headers: pairs })`,
         `}`,
-        `export async function runWithMiddlewares(baseFetch, request, context) {`,
-        `  await initBloodRuntime()`,
+        `export function createBloodFastLocal(fastDispatchFn, matchRulesFn, baseURL) {`,
+        `  const normBase = baseURL && baseURL !== '/' ? (baseURL.endsWith('/') ? baseURL.slice(0, -1) : baseURL) : ''`,
+        `  return function bloodFastLocal(method, target, initHeaders) {`,
+        `    if (!_runtimeReady) return undefined`,
+        `    const qIdx = target.indexOf('?')`,
+        `    const pathname = qIdx === -1 ? target : target.slice(0, qIdx)`,
+        `    if (normBase && pathname !== normBase && !pathname.startsWith(normBase + '/')) return undefined`,
+        `    const rules = matchRulesFn ? matchRulesFn(pathname, method) : null`,
+        `    if (rules && (rules.redirect || rules.proxy || rules.headers || rules.cors)) return undefined`,
+        `    const strippedPath = !normBase ? pathname : (pathname === normBase ? '/' : pathname.slice(normBase.length))`,
+        `    const strippedTarget = strippedPath === pathname ? target : (qIdx === -1 ? strippedPath : strippedPath + target.slice(qIdx))`,
+        `    let rawHdrs = ''`,
+        `    if (initHeaders) {`,
+        `      if (typeof initHeaders.entries === 'function') {`,
+        `        for (const [k, v] of initHeaders.entries()) rawHdrs += k + ': ' + v + '\\r\\n'`,
+        `      } else if (Array.isArray(initHeaders)) {`,
+        `        for (let i = 0; i < initHeaders.length; i++) {`,
+        `          const p = initHeaders[i]`,
+        `          if (p) rawHdrs += p[0] + ': ' + p[1] + '\\r\\n'`,
+        `        }`,
+        `      } else if (typeof initHeaders === 'object') {`,
+        `        for (const k in initHeaders) {`,
+        `          const v = initHeaders[k]`,
+        `          if (v !== undefined) rawHdrs += k + ': ' + v + '\\r\\n'`,
+        `        }`,
+        `      }`,
+        `    }`,
+        `    const fastOut = fastDispatchFn(method, strippedTarget, rawHdrs, null)`,
+        `    if (fastOut === undefined) return undefined`,
+        `    if (typeof fastOut?.then === 'function') return fastOut.then(fastResultToWebResponse)`,
+        `    return fastResultToWebResponse(fastOut)`,
+        `  }`,
+        `}`,
+        `function serializeReqHeadersRaw(headers) {`,
+        `  if (!headers) return ''`,
+        `  let out = ''`,
+        `  for (const [k, v] of headers.entries()) out += k + ': ' + v + '\\r\\n'`,
+        `  return out`,
+        `}`,
+        `export async function runWithMiddlewares(baseFetch, request, context, fastDispatchFn, matchRulesFn, baseURL) {`,
+        `  if (!_runtimeReady) await initBloodRuntime()`,
+        `  // Direct in-process fast path for internal SSR localFetch (e.g. useFetch('/api/ping'))`,
+        `  if (fastDispatchFn && (request.method === 'GET' || request.method === 'HEAD') && !request.signal?.aborted) {`,
+        `    const rawUrl = request.url`,
+        `    const pathStart = rawUrl.indexOf('/', rawUrl.indexOf('://') + 3)`,
+        `    const target = pathStart === -1 ? '/' : rawUrl.slice(pathStart)`,
+        `    const qIdx = target.indexOf('?')`,
+        `    const pathname = qIdx === -1 ? target : target.slice(0, qIdx)`,
+        `    const normBase = baseURL && baseURL !== '/' ? (baseURL.endsWith('/') ? baseURL.slice(0, -1) : baseURL) : ''`,
+        `    if (!normBase || pathname === normBase || pathname.startsWith(normBase + '/')) {`,
+        `      const strippedPath = !normBase ? pathname : (pathname === normBase ? '/' : pathname.slice(normBase.length))`,
+        `      const rules = matchRulesFn ? matchRulesFn(pathname, request.method) : null`,
+        `      if (!rules || (!rules.redirect && !rules.proxy && !rules.headers && !rules.cors)) {`,
+        `        const strippedTarget = strippedPath === pathname ? target : (qIdx === -1 ? strippedPath : strippedPath + target.slice(qIdx))`,
+        `        const rawHdrs = serializeReqHeadersRaw(request.headers)`,
+        `        const fastOut = fastDispatchFn(request.method, strippedTarget, rawHdrs, null)`,
+        `        if (fastOut !== undefined) {`,
+        `          const resolved = typeof fastOut?.then === 'function' ? await fastOut : fastOut`,
+        `          return fastResultToWebResponse(resolved)`,
+        `        }`,
+        `      }`,
+        `    }`,
+        `  }`,
         `  const nitroHooks = useNitroApp().hooks`,
         `  const resHeaders = new FastHeaders()`,
         `  const event = {`,
@@ -937,43 +1065,112 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
       ].join('\n')
     },
     transform(code: string, id: string) {
+      // Cache the loaded app fetch handler once per worker in virtual vite-server/fetch.mjs
+      if (
+        (id.includes('vite-server/fetch.mjs') || id.includes('vite-server%2Ffetch.mjs')) &&
+        code.includes('createAppFetch(')
+      ) {
+        const next = code.replace(
+          /createAppFetch\(\(\) => (import\(.+\))\)/,
+          'createAppFetch((() => { let _p; return () => (_p ??= $1.catch((e) => { _p = undefined; throw e })) })())',
+        )
+        if (next !== code) return { code: next, map: null }
+      }
+      // Fast in-process localFetch path in @nuxt/vite-server/dist/runtime/fetch.mjs
+      if (
+        id.includes('vite-server/dist/runtime/fetch.mjs') &&
+        code.includes('function createAppFetch(loadFetch) {')
+      ) {
+        const next = code.replace(
+          /function createAppFetch\(loadFetch\) \{[\s\S]*?return globalThis\.fetch\(resource, init\);\n\t\};\n\}/,
+          `function createAppFetch(loadFetch) {
+	let _resolvedFetch = null;
+	return (resource, init, parent) => {
+		if (typeof resource === "string" && resource[0] === "/") {
+			const signal = init?.signal;
+			if (!signal && _resolvedFetch && _resolvedFetch.__bloodFastLocal) {
+				const rawMethod = init?.method;
+				const method = rawMethod ? normalizeMethod(rawMethod) : "GET";
+				if ((method === "GET" || method === "HEAD") && !init?.body) {
+					const fast = _resolvedFetch.__bloodFastLocal(method, resource, init?.headers);
+					if (fast !== undefined) {
+						const redirectMode = init?.redirect ?? "follow";
+						const handleRedirect = (res) => {
+							if (!REDIRECT_STATUSES.has(res.status) || redirectMode === "manual") return res;
+							const loc = res.headers.get("location");
+							if (loc === null) return res;
+							if (redirectMode === "error") throw new TypeError("Fetch redirect is not allowed");
+							const target = new URL(loc, \`\${LOCAL_ORIGIN}\${resource}\`);
+							if (target.origin !== LOCAL_ORIGIN) return globalThis.fetch(target, { ...init, method });
+							return fetchFollowingRedirects(_resolvedFetch, \`\${target.pathname}\${target.search}\`, init, isInProcessParent(parent) ? parent.context : parent);
+						};
+						if (typeof fast?.then === "function") return fast.then(handleRedirect);
+						if (!REDIRECT_STATUSES.has(fast.status) || redirectMode === "manual") return Promise.resolve(fast);
+						return Promise.resolve().then(() => handleRedirect(fast));
+					}
+				}
+			}
+			const context = isInProcessParent(parent) ? parent.context : parent;
+			return new Promise((resolve, reject) => {
+				const abort = () => reject(signal?.reason);
+				if (signal?.aborted) {
+					abort();
+					return;
+				}
+				signal?.addEventListener("abort", abort, { once: true });
+				(_resolvedFetch ? Promise.resolve(_resolvedFetch) : loadFetch().then((f) => (_resolvedFetch = f))).then((fetch) => {
+					signal?.throwIfAborted();
+					return fetchFollowingRedirects(fetch, resource, init, context);
+				}).then(resolve, reject).finally(() => signal?.removeEventListener("abort", abort));
+			});
+		}
+		return globalThis.fetch(resource, init);
+	};
+}`,
+        )
+        if (next !== code) return { code: next, map: null }
+      }
       if (!id.includes('server-handler.mjs')) return
-      const anchor1 = 'const renderer = createNuxtRenderer(createRendererOptions('
-      const anchor2 = 'export const fetch = createFetchHandler('
+      const mCreateFetch =
+        /export const fetch = createFetchHandler\(([^,\n]+),\s*([^,\n]+),\s*([^,\n]+),\s*findServerHandler\)/.exec(
+          code,
+        )
       const anchor3 = 'export default { fetch }'
-      if (!code.includes(anchor2) || !code.includes(anchor3)) {
+      if (!mCreateFetch || !code.includes(anchor3)) {
         throw new Error(
-          `[bloodlet] Incompatible @nuxt/vite-server server-handler.mjs layout (${id}): expected "${anchor2}" and "${anchor3}".`,
+          `[bloodlet] Incompatible @nuxt/vite-server server-handler.mjs layout (${id}): expected "export const fetch = createFetchHandler(...)" and "${anchor3}".`,
         )
       }
-      let replaced = code
-      if (replaced.includes(anchor1)) {
-        replaced = replaced.replace(
-          anchor1,
-          'const _bloodWrapRendererOpts = (opts) => { try { _bloodBridgeHooks(opts?.hooks?.()) } catch {}; return opts }\nconst renderer = createNuxtRenderer(_bloodWrapRendererOpts(createRendererOptions(',
-        )
-      }
+      const [fullCreateFetch, rendererExpr, matchRulesExpr, baseUrlExpr] = mCreateFetch
+      let replaced = code.replace(
+        /const renderer = createNuxtRenderer\((createRendererOptions\([^\n]+\))\)/,
+        'const renderer = createNuxtRenderer(_bloodMemoRendererOpts($1))',
+      )
       replaced = replaced
-        .replace(anchor2, 'const _bloodBaseFetch = createFetchHandler(')
+        .replace(
+          fullCreateFetch,
+          [
+            `const _bloodMatchRules = _bloodMemoRules(${matchRulesExpr})`,
+            `const _bloodBaseFetch = createFetchHandler(${rendererExpr}, _bloodMatchRules, ${baseUrlExpr}, findServerHandler)`,
+          ].join('\n'),
+        )
         .replace(
           anchor3,
           [
-            'export const fetch = (request, context) => _bloodRunMw(_bloodBaseFetch, request, context)',
-            'fetch.__bloodDispatch = _bloodCreateFast(findServerHandler)',
+            'const _bloodFast = _bloodCreateFast(findServerHandler)',
+            `export const fetch = (request, context) => _bloodRunMw(_bloodBaseFetch, request, context, _bloodFast, _bloodMatchRules, ${baseUrlExpr})`,
+            'fetch.__bloodDispatch = _bloodFast',
+            `fetch.__bloodFastLocal = _bloodCreateFastLocal(_bloodFast, _bloodMatchRules, ${baseUrlExpr})`,
             'fetch.__bloodWsResolve = _bloodCreateWs(findServerHandler)',
             'fetch.__bloodInit = _bloodInit',
             'fetch.__bloodShutdown = _bloodShutdown',
             'export default { fetch }',
           ].join('\n'),
         )
-      const balanced = replaced.replace(
-        /(_bloodWrapRendererOpts\(createRendererOptions\([^\n]+)\)\n/,
-        '$1))\n',
-      )
       return {
         code: [
-          `import { runWithMiddlewares as _bloodRunMw, createBloodFastDispatch as _bloodCreateFast, createBloodWsResolver as _bloodCreateWs, initBloodRuntime as _bloodInit, shutdownBloodRuntime as _bloodShutdown, bridgeBloodServerHooks as _bloodBridgeHooks } from ${JSON.stringify(VIRTUAL_RUNTIME_ID)}`,
-          balanced,
+          `import { runWithMiddlewares as _bloodRunMw, createBloodFastDispatch as _bloodCreateFast, createBloodFastLocal as _bloodCreateFastLocal, createBloodWsResolver as _bloodCreateWs, initBloodRuntime as _bloodInit, shutdownBloodRuntime as _bloodShutdown, memoizeRendererOpts as _bloodMemoRendererOpts, memoizeRouteRules as _bloodMemoRules } from ${JSON.stringify(VIRTUAL_RUNTIME_ID)}`,
+          replaced,
         ].join('\n'),
         map: null,
       }

@@ -73,6 +73,7 @@ priv struct DeferredWorkerCmd {
     priv kind: u8,
     priv req_id: u32,
     priv code: u16,
+    priv release_inflight: bool,
 }
 
 priv struct SwrWireEntry {
@@ -135,6 +136,7 @@ priv linear struct WorkerSlot {
     priv fd: Option<std.os.Fd>,
     priv child: Option<std.sys.IoChild>,
     priv ready: bool,
+    priv in_flight: u32,
     priv spawn_deadline_ns: u64,
     priv restart_at_ns: u64,
     priv consecutive_failures: u32,
@@ -1358,6 +1360,7 @@ priv fn close_client(
                     kind: B2W_WS_CLOSE,
                     req_id,
                     code: 1001u16,
+                    release_inflight: was_inflight,
                 })
             } else if was_inflight {
                 deferred_wcmds.push(DeferredWorkerCmd {
@@ -1365,6 +1368,7 @@ priv fn close_client(
                     kind: B2W_CANCEL,
                     req_id,
                     code: 0u16,
+                    release_inflight: true,
                 })
             }
             if metrics.active_clients > 0u64 {
@@ -1411,6 +1415,12 @@ priv fn close_client(
     }
 }
 
+priv fn dec_inflight(mut w: WorkerSlot) {
+    if w.in_flight > 0u32 {
+        w.in_flight -= 1u32
+    }
+}
+
 priv fn drain_deferred_worker_cmds(
     mut workers: Vec<WorkerSlot>,
     mut cmds: Vec<DeferredWorkerCmd>,
@@ -1420,6 +1430,9 @@ priv fn drain_deferred_worker_cmds(
     for i in 0u64..n {
         let cmd: DeferredWorkerCmd = cmds[i]
         if cmd.worker_idx < nw && workers[cmd.worker_idx].ready {
+            if cmd.release_inflight {
+                dec_inflight(mut workers[cmd.worker_idx])
+            }
             if cmd.kind == B2W_WS_CLOSE {
                 encode_ws_close(mut workers[cmd.worker_idx].tx, cmd.req_id, cmd.code)
             } else if cmd.kind == B2W_CANCEL {
@@ -1596,13 +1609,23 @@ priv fn flush_worker(
 
 priv fn pick_ready_worker(workers: Vec<WorkerSlot>, rr_start: u64) -> Option<(u64, u64)> {
     let nw: u64 = workers.len_linear()
+    let best_wi: u64 = nw
+    let best_load: u32 = std.u32.MAX
     for step in 0u64..nw {
         let wi: u64 = (rr_start + step) % nw
-        if workers[wi].ready {
-            return Option.Some((wi, rr_start.wrapping_add(step + 1u64)))
+        if workers[wi].ready && workers[wi].in_flight < best_load {
+            best_load = workers[wi].in_flight
+            best_wi = wi
+            if best_load == 0u32 {
+                break
+            }
         }
     }
-    Option.None
+    if best_wi < nw {
+        Option.Some((best_wi, best_wi.wrapping_add(1u64) % nw))
+    } else {
+        Option.None
+    }
 }
 
 priv fn clear_bg_swr_for_worker(
@@ -1660,6 +1683,7 @@ priv fn begin_worker_restart(
         .None => (),
     }
     workers[wi].ready = false
+    workers[wi].in_flight = 0u32
     workers[wi].rx.clear()
     workers[wi].rx_off = 0u64
     workers[wi].tx.clear()
@@ -2327,6 +2351,7 @@ priv fn process_client_rx(
                                     .Some(fh) => encode_ws_open(mut workers[w_idx].tx, req_id, raw[t_off..(t_off + t_len)], fh.view_of()),
                                     .None => encode_ws_open(mut workers[w_idx].tx, req_id, raw[t_off..(t_off + t_len)], raw[h_start..h_end]),
                                 }
+                                workers[w_idx].in_flight += 1u32
                                 slot.waiting_worker = true
                                 slot.req_started_ns = now_ns
                                 slot.pending_worker_idx = w_idx
@@ -2445,6 +2470,7 @@ priv fn process_client_rx(
                                 [],
                             )
                         }
+                        workers[w_idx].in_flight += 1u32
                         bg_swr.insert(bg_id, BgSwrFlight {
                             key: cache_key.clone(),
                             worker_idx: w_idx,
@@ -2534,6 +2560,7 @@ priv fn process_client_rx(
             )
         }
 
+        workers[w_idx].in_flight += 1u32
         slot.waiting_worker = true
         slot.req_started_ns = now_ns
         slot.pending_worker_idx = w_idx
@@ -2606,6 +2633,7 @@ priv fn process_worker_rx(
 
             if (req_id & BG_SWR_BIT) != 0u32 {
                 if bg_swr.remove(req_id) is .Some(bg) {
+                    dec_inflight(mut worker)
                     if is_swr_response_cacheable(status, raw[h_start..h_end]) {
                         let secs: u64 = if bg.rules.swr_secs > 0u64 { bg.rules.swr_secs } else { 60u64 }
                         let entry: SwrWireEntry = build_swr_entry_from_parts(
@@ -2669,6 +2697,7 @@ priv fn process_worker_rx(
                                 write_wire_with_extra_headers(mut clients[slot_idx].tx, entry.wire_get.view_of(), [], close_flag)
                             }
                             swr_total_bytes = insert_swr_bounded(mut swr_cache, swr_total_bytes, move key, move entry)
+                            dec_inflight(mut worker)
                             clients[slot_idx].waiting_worker = false
                             clients[slot_idx].req_started_ns = 0u64
                             clients[slot_idx].pending_is_head = false
@@ -2728,6 +2757,7 @@ priv fn process_worker_rx(
                         },
                     }
 
+                    dec_inflight(mut worker)
                     clients[slot_idx].waiting_worker = false
                     clients[slot_idx].req_started_ns = 0u64
                     clients[slot_idx].pending_is_head = false
@@ -2755,6 +2785,7 @@ priv fn process_worker_rx(
             if (req_id & BG_SWR_BIT) != 0u32 {
                 // Streaming responses are not stored in SWR: cancel flight and reset revalidating flag
                 if bg_swr.remove(req_id) is .Some(bg) {
+                    dec_inflight(mut worker)
                     if swr_cache.remove(bg.key) is .Some(old) {
                         old.revalidating = false
                         swr_cache.insert(bg.key, move old)
@@ -2765,6 +2796,7 @@ priv fn process_worker_rx(
                     kind: B2W_CANCEL,
                     req_id,
                     code: 0u16,
+                    release_inflight: false,
                 })
                 worker.rx_off += frame_len
                 continue
@@ -2840,6 +2872,7 @@ priv fn process_worker_rx(
                     && (clients[slot_idx].gen & 0xfffu32) == gen
                 {
                     clients[slot_idx].tx.push_str("0\r\n\r\n")
+                    dec_inflight(mut worker)
                     clients[slot_idx].streaming = false
                     clients[slot_idx].waiting_worker = false
                     clients[slot_idx].req_started_ns = 0u64
@@ -2856,6 +2889,7 @@ priv fn process_worker_rx(
             let gen: u32 = req_id & 0xfffu32
             if (req_id & BG_SWR_BIT) != 0u32 {
                 if bg_swr.remove(req_id) is .Some(bg) {
+                    dec_inflight(mut worker)
                     if swr_cache.remove(bg.key) is .Some(old) {
                         old.revalidating = false
                         swr_cache.insert(bg.key, move old)
@@ -2866,6 +2900,9 @@ priv fn process_worker_rx(
                     && clients[slot_idx].pending_worker_idx == worker_idx
                     && (clients[slot_idx].gen & 0xfffu32) == gen
                 {
+                    if clients[slot_idx].waiting_worker || clients[slot_idx].streaming {
+                        dec_inflight(mut worker)
+                    }
                     clients[slot_idx].streaming = false
                     clients[slot_idx].waiting_worker = false
                     close_client(mut poller, mut clients[slot_idx], slot_idx, mut free_slots, mut deferred_wcmds, mut metrics)
@@ -2884,6 +2921,7 @@ priv fn process_worker_rx(
                     clients[slot_idx].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
                     clients[slot_idx].tx.push_str(clients[slot_idx].ws_accept)
                     clients[slot_idx].tx.push_str("\r\n\r\n")
+                    dec_inflight(mut worker)
                     clients[slot_idx].waiting_worker = false
                     clients[slot_idx].req_started_ns = 0u64
                     clients[slot_idx].ws_mode = true
@@ -2955,6 +2993,9 @@ priv fn process_worker_rx(
                     && (clients[slot_idx].gen & 0xfffu32) == gen
                 {
                     write_simple_error_wire(mut clients[slot_idx].tx, status, http.reason(status))
+                    if clients[slot_idx].waiting_worker {
+                        dec_inflight(mut worker)
+                    }
                     clients[slot_idx].waiting_worker = false
                     clients[slot_idx].ws_registered = false
                     clients[slot_idx].req_started_ns = 0u64
@@ -3003,6 +3044,7 @@ pub fn run_uds_reactor(
             fd: Option.Some(move fd),
             child: Option.Some(move child),
             ready: true,
+            in_flight: 0u32,
             spawn_deadline_ns: 0u64,
             restart_at_ns: 0u64,
             consecutive_failures: 0u32,
@@ -3208,6 +3250,7 @@ pub fn run_uds_reactor(
                                                 .None => (),
                                             }
                                             workers[wid].ready = true
+                                            workers[wid].in_flight = 0u32
                                             workers[wid].consecutive_failures = 0u32
                                             workers[wid].spawn_deadline_ns = 0u64
                                             workers[wid].restart_at_ns = 0u64
@@ -3472,6 +3515,7 @@ pub fn run_uds_reactor(
                             kind: B2W_CANCEL,
                             req_id,
                             code: 0u16,
+                            release_inflight: true,
                         })
                         write_simple_error_wire(mut clients[ci].tx, 504u16, "Gateway Timeout")
                         let _ = flush_client(mut poller, mut clients[ci], ci, mut free_slots, mut deferred_wcmds, mut pending_parse, mut metrics)
@@ -3508,6 +3552,9 @@ pub fn run_uds_reactor(
             }
             for i in 0u64..expired_bgs.len() {
                 if bg_swr.remove(expired_bgs[i]) is .Some(bg) {
+                    if bg.worker_idx < num_workers {
+                        dec_inflight(mut workers[bg.worker_idx])
+                    }
                     if swr_cache.remove(bg.key) is .Some(old) {
                         old.revalidating = false
                         swr_cache.insert(bg.key, move old)

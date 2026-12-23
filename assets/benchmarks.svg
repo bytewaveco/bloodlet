@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 430" width="820" height="430" role="img" aria-labelledby="title desc">
   <title id="title">Bloodlet vs Nitro v3 Throughput Benchmarks</title>
-  <desc id="desc">Horizontal bar chart comparing requests per second on Apple Silicon (3 client threads, c=60, 2500ms, interleaved A/B and B/A, 0 errors). Static: Bloodlet 163.8k vs Nitro 42.3k (3.9x). SWR Cached API: Bloodlet 165.3k vs Nitro 47.2k (3.5x). Native .blood endpoint: Bloodlet 164.4k. Unmodified TS JSON API: Bloodlet 132.9k vs Nitro 108.0k (1.23x). Dynamic SSR: Bloodlet 9.1k vs Nitro 9.1k (parity).</desc>
+  <desc id="desc">Horizontal bar chart comparing requests per second on Apple Silicon (3 client threads, c=60, 2500ms, interleaved A/B and B/A, 0 errors). Static: Bloodlet 155.1k vs Nitro 40.7k (3.8x). SWR Cached API: Bloodlet 156.6k vs Nitro 48.3k (3.2x). Native .blood endpoint: Bloodlet 157.3k. Unmodified TS JSON API: Bloodlet 125.9k vs Nitro 100.7k (1.25x). Dynamic Vue SSR: Bloodlet 11.1k vs Nitro 8.7k (1.28x).</desc>
   <style>
     svg {
       --bg: #ffffff;
@@ -70,28 +70,28 @@
   <!-- Row 1: Static -->
   <text class="row-title" x="28" y="96">Static asset</text>
   <text class="row-path mono" x="28" y="112">/hello.txt</text>
-  <rect x="210" y="82" width="431" height="15" rx="4" fill="var(--blood)"/>
-  <text class="val" x="649" y="94">163.8k r/s</text>
-  <rect x="210" y="101" width="111" height="13" rx="4" fill="var(--nitro)"/>
-  <text class="val-muted" x="329" y="112">42.3k r/s</text>
+  <rect x="210" y="82" width="408" height="15" rx="4" fill="var(--blood)"/>
+  <text class="val" x="626" y="94">155.1k r/s</text>
+  <rect x="210" y="101" width="107" height="13" rx="4" fill="var(--nitro)"/>
+  <text class="val-muted" x="325" y="112">40.7k r/s</text>
   <rect class="badge-bg" x="738" y="86" width="56" height="22" rx="11"/>
-  <text class="badge" x="766" y="101" text-anchor="middle">3.9×</text>
+  <text class="badge" x="766" y="101" text-anchor="middle">3.8×</text>
 
   <!-- Row 2: Cached SWR -->
   <text class="row-title" x="28" y="150">Cached API (SWR)</text>
   <text class="row-path mono" x="28" y="166">/api/cached</text>
-  <rect x="210" y="136" width="435" height="15" rx="4" fill="var(--blood)"/>
-  <text class="val" x="653" y="148">165.3k r/s</text>
-  <rect x="210" y="155" width="124" height="13" rx="4" fill="var(--nitro)"/>
-  <text class="val-muted" x="342" y="166">47.2k r/s</text>
+  <rect x="210" y="136" width="412" height="15" rx="4" fill="var(--blood)"/>
+  <text class="val" x="630" y="148">156.6k r/s</text>
+  <rect x="210" y="155" width="127" height="13" rx="4" fill="var(--nitro)"/>
+  <text class="val-muted" x="345" y="166">48.3k r/s</text>
   <rect class="badge-bg" x="738" y="140" width="56" height="22" rx="11"/>
-  <text class="badge" x="766" y="155" text-anchor="middle">3.5×</text>
+  <text class="badge" x="766" y="155" text-anchor="middle">3.2×</text>
 
   <!-- Row 3: Native .blood -->
   <text class="row-title" x="28" y="204">Native .blood route</text>
   <text class="row-path mono" x="28" y="220">/api/native-ping</text>
-  <rect x="210" y="190" width="432" height="15" rx="4" fill="var(--blood-native)"/>
-  <text class="val" x="650" y="202">164.4k r/s</text>
+  <rect x="210" y="190" width="414" height="15" rx="4" fill="var(--blood-native)"/>
+  <text class="val" x="632" y="202">157.3k r/s</text>
   <text class="val-muted" x="210" y="220">zero JS · zero IPC (Bloodlet only)</text>
   <rect class="badge-bg" x="738" y="194" width="56" height="22" rx="11"/>
   <text class="badge" x="766" y="209" text-anchor="middle">native</text>
@@ -99,22 +99,22 @@
   <!-- Row 4: JSON API (.ts) -->
   <text class="row-title" x="28" y="258">JSON API (unmodified TS)</text>
   <text class="row-path mono" x="28" y="274">/api/ping</text>
-  <rect x="210" y="244" width="349" height="15" rx="4" fill="var(--blood)"/>
-  <text class="val" x="567" y="256">132.9k r/s</text>
-  <rect x="210" y="263" width="284" height="13" rx="4" fill="var(--nitro)"/>
-  <text class="val-muted" x="502" y="274">108.0k r/s</text>
+  <rect x="210" y="244" width="331" height="15" rx="4" fill="var(--blood)"/>
+  <text class="val" x="549" y="256">125.9k r/s</text>
+  <rect x="210" y="263" width="265" height="13" rx="4" fill="var(--nitro)"/>
+  <text class="val-muted" x="483" y="274">100.7k r/s</text>
   <rect class="badge-bg" x="738" y="248" width="56" height="22" rx="11"/>
-  <text class="badge" x="766" y="263" text-anchor="middle">1.23×</text>
+  <text class="badge" x="766" y="263" text-anchor="middle">1.25×</text>
 
   <!-- Row 5: Dynamic SSR -->
   <text class="row-title" x="28" y="312">Dynamic Vue SSR</text>
   <text class="row-path mono" x="28" y="328">/</text>
-  <rect x="210" y="298" width="26" height="15" rx="4" fill="var(--blood)"/>
-  <text class="val" x="244" y="310">9.1k r/s</text>
-  <rect x="210" y="317" width="26" height="13" rx="4" fill="var(--nitro)"/>
-  <text class="val-muted" x="244" y="328">9.1k r/s</text>
+  <rect x="210" y="298" width="29" height="15" rx="4" fill="var(--blood)"/>
+  <text class="val" x="247" y="310">11.1k r/s <tspan class="val-muted" font-weight="400">· 9.7ms p95</tspan></text>
+  <rect x="210" y="317" width="23" height="13" rx="4" fill="var(--nitro)"/>
+  <text class="val-muted" x="241" y="328">8.7k r/s · 12.5ms p95</text>
   <rect class="badge-bg" x="738" y="302" width="56" height="22" rx="11"/>
-  <text class="badge" x="766" y="317" text-anchor="middle">parity</text>
+  <text class="badge" x="766" y="317" text-anchor="middle">1.28×</text>
 
   <!-- Footer summary strip -->
   <line class="grid" x1="28" y1="354" x2="792" y2="354"/>
@@ -123,10 +123,10 @@
   <text class="stat-v" x="28" y="399">53 / 53 <tspan class="sub" font-weight="400">(Nitro 50/50)</tspan></text>
 
   <text class="stat-k" x="236" y="378">RSS TREE (LOADED)</text>
-  <text class="stat-v" x="236" y="399">328–334 MB <tspan class="sub" font-weight="400">vs 351–360 MB</tspan></text>
+  <text class="stat-v" x="236" y="399">325–326 MB <tspan class="sub" font-weight="400">vs 365–527 MB</tspan></text>
 
   <text class="stat-k" x="486" y="378">BLOODLET SELF RSS</text>
-  <text class="stat-v" x="486" y="399">4.5 → 14.1 MB</text>
+  <text class="stat-v" x="486" y="399">4.5 → 13.5 MB</text>
 
   <text class="stat-k" x="668" y="378">COLD START</text>
   <text class="stat-v" x="668" y="399">65 ms <tspan class="sub" font-weight="400">vs 72 ms</tspan></text>

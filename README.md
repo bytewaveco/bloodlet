@@ -68,13 +68,13 @@ During `nuxt build`, Bloodlet compiles matching `.blood` endpoints straight into
   <img src="assets/benchmarks.svg" alt="Bloodlet vs Nitro v3 throughput and memory benchmarks" width="820">
 </p>
 
-Measured on Apple Silicon (`macOS`, Node `v24.22.1`, Blood `0.0.19`) across truly interleaved A/B + B/A passes with 3 client worker threads (`c=60`, `2500ms` per scenario, response bodies verified, `0` errors). Bloodlet runs 2 processes (the native binary + 1 Node worker) vs Nitro's 1 Node process; full process-tree RSS and Bloodlet self RSS are both reported above.
+Measured on Apple Silicon (`macOS`, Node `v24.22.1`, Blood `0.0.19`) across truly interleaved A/B + B/A passes with 3 client worker threads (`c=60`, `2500ms` per scenario, response bodies verified, `0` errors). Bloodlet runs 2 processes (the native binary + 1 Node worker) vs Nitro's 1 Node process; full process-tree RSS and Bloodlet self RSS are both reported above. Scaling to `BLOODLET_WORKERS=2` with least-in-flight scheduling reaches `16.6k r/s` (`7.5ms` p95) on dynamic Vue SSR (`/`).
 
 ## What you get
 
 - **Full self-hosted Nitro v3 surface.** `server/api/`, `server/routes/`, `server/middleware/`, `server/plugins/` (including `render:html` & `render:response`), `server/tasks/`, `server/utils/` auto-imports, `server/assets/`, and `nitro/*` runtime modules (`useStorage`, `defineCached*`, `runTask`, `defineWebSocketHandler`).
 - **Native static & route rules.** Pre-encoded Brotli + Gzip + identity wire buffers, `ETag`/`304`, `Range`/`206`/`416`, 64 KiB chunked disk streaming for files `> 1 MiB`, wildcard redirects, CORS, reverse proxy, and byte-bounded background SWR with RFC 9111 cookie/auth isolation.
-- **Supervised worker pool.** Scale with `BLOODLET_WORKERS=auto|N`. Worker crashes fail only pre-commit in-flight requests (`502`), cleanly close mid-stream or WebSocket connections, and respawn asynchronously with backoff while static, SWR, and native traffic keep serving.
+- **Supervised worker pool.** Scale with `BLOODLET_WORKERS=auto|N` and least-in-flight dispatch. Worker crashes fail only pre-commit in-flight requests (`502`), cleanly close mid-stream or WebSocket connections, and respawn asynchronously with backoff while static, SWR, and native traffic keep serving.
 - **No serverless/edge emulation.** Bloodlet targets long-lived hosts (bare metal, VMs, Docker, Fly, Railway). Setting `nitro.preset` or `NITRO_PRESET` to an unsupported preset such as `cloudflare-pages` or `vercel` exits loudly at build time.
 - **Built-in conformance gym.** Run the shared 53-test suite, 9 parity/resilience checks, and interleaved benchmarks locally:
 
