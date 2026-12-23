@@ -26,6 +26,8 @@ pub fn handle(req: NativeRequest) -> NativeResponse {
 }
 ```
 
+Each route compiles in its own Blood namespace. Two routes can declare helpers with the same name. You can use `NativeRequest` and `NativeResponse` directly or qualify them with `bloodlet.`.
+
 ### `NativeRequest`
 - `req.method: http.Method`
 - `req.path: str`

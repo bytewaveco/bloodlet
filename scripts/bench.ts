@@ -28,6 +28,7 @@ interface ScenarioResult {
   requests: number
   errors: number
   non200: number
+  invalidBody: number
   rps: number
   p50Ms: number
   p95Ms: number
@@ -96,7 +97,7 @@ const LOAD_WORKER_CODE = `
 const { parentPort, workerData } = require('node:worker_threads')
 const http = require('node:http')
 
-const { port, path, headers, concurrency, durationMs } = workerData
+const { port, path, headers, concurrency, durationMs, expected } = workerData
 const agent = new http.Agent({ keepAlive: true, maxSockets: concurrency * 2 })
 
 function one() {
@@ -105,8 +106,15 @@ function one() {
     const req = http.request(
       { host: '127.0.0.1', port, path, method: 'GET', agent, headers },
       (res) => {
-        res.on('data', () => {})
-        res.on('end', () => resolve({ status: res.statusCode ?? 0, ms: performance.now() - start }))
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { body += chunk })
+        res.on('error', reject)
+        res.on('end', () => resolve({
+          status: res.statusCode ?? 0,
+          ms: performance.now() - start,
+          valid: body.includes(expected),
+        }))
       },
     )
     req.on('error', reject)
@@ -118,6 +126,7 @@ async function run() {
   const latencies = []
   let errors = 0
   let non200 = 0
+  let invalidBody = 0
   const endAt = performance.now() + durationMs
   const startAt = performance.now()
   await Promise.all(
@@ -125,8 +134,9 @@ async function run() {
       while (performance.now() < endAt) {
         try {
           const r = await one()
-          latencies.push(r.ms)
           if (r.status !== 200) non200 += 1
+          else if (!r.valid) invalidBody += 1
+          else latencies.push(r.ms)
         } catch {
           errors += 1
         }
@@ -135,7 +145,7 @@ async function run() {
   )
   const elapsedSec = (performance.now() - startAt) / 1000
   agent.destroy()
-  parentPort.postMessage({ latencies, errors, non200, elapsedSec })
+  parentPort.postMessage({ latencies, errors, non200, invalidBody, elapsedSec })
 }
 run()
 `
@@ -166,17 +176,18 @@ async function runScenario(port: number, scenario: BenchScenario): Promise<Scena
     warmAgent.destroy()
   }
 
-  const perThreadConcurrency = Math.max(1, Math.ceil(CONCURRENCY / CLIENT_THREADS))
+  const threads = Math.min(CLIENT_THREADS, CONCURRENCY)
   const results = await Promise.all(
-    Array.from({ length: CLIENT_THREADS }, () =>
-      new Promise<{ latencies: number[]; errors: number; non200: number; elapsedSec: number }>((resolve, reject) => {
+    Array.from({ length: threads }, (_, index) =>
+      new Promise<{ latencies: number[]; errors: number; non200: number; invalidBody: number; elapsedSec: number }>((resolve, reject) => {
         const w = new Worker(LOAD_WORKER_CODE, {
           eval: true,
           workerData: {
             port,
             path: scenario.path,
             headers: scenario.headers,
-            concurrency: perThreadConcurrency,
+            expected: scenario.expectBodySubstr,
+            concurrency: Math.floor(CONCURRENCY / threads) + Number(index < CONCURRENCY % threads),
             durationMs: DURATION_MS,
           },
         })
@@ -189,11 +200,13 @@ async function runScenario(port: number, scenario: BenchScenario): Promise<Scena
   const latencies: number[] = []
   let errors = 0
   let non200 = 0
+  let invalidBody = 0
   let maxElapsed = 0
   for (const r of results) {
     for (let i = 0; i < r.latencies.length; i++) latencies.push(r.latencies[i])
     errors += r.errors
     non200 += r.non200
+    invalidBody += r.invalidBody
     if (r.elapsedSec > maxElapsed) maxElapsed = r.elapsedSec
   }
   latencies.sort((a, b) => a - b)
@@ -203,6 +216,7 @@ async function runScenario(port: number, scenario: BenchScenario): Promise<Scena
     requests: latencies.length,
     errors,
     non200,
+    invalidBody,
     rps: latencies.length / (maxElapsed || 1),
     p50Ms: percentile(latencies, 50),
     p95Ms: percentile(latencies, 95),
@@ -317,6 +331,7 @@ function printBenchTable(title: string, reports: BuilderBenchReport[]) {
           if (!found) return pad('-', colW)
           const warnParts: string[] = []
           if (found.non200 > 0) warnParts.push(`${found.non200}!`)
+          if (found.invalidBody > 0) warnParts.push(`${found.invalidBody} bad bodies`)
           if (found.errors > 0) warnParts.push(`${found.errors}err`)
           const warn = warnParts.length > 0 ? ` [${warnParts.join(',')}]` : ''
           return pad(
@@ -330,7 +345,10 @@ function printBenchTable(title: string, reports: BuilderBenchReport[]) {
 }
 
 async function main() {
-  const builders = parseBuilders(['nitro', 'vite', 'blood'])
+  if (![CLIENT_THREADS, CONCURRENCY, DURATION_MS].every(n => Number.isSafeInteger(n) && n > 0)) {
+    throw new Error('BENCH_CLIENTS, BENCH_CONCURRENCY and BENCH_DURATION_MS must be positive integers')
+  }
+  const builders = parseBuilders()
   const skipBuild = process.env.BENCH_SKIP_BUILD === '1'
   const interleave = process.env.BENCH_INTERLEAVE !== '0' && builders.length >= 2
 
@@ -374,6 +392,9 @@ async function main() {
     ) + '\n',
   )
   console.log(`\nSaved benchmark snapshot to ${outPath}`)
+  if ([...pass1, ...pass2].some(r => r.scenarios.some(s => s.errors || s.non200 || s.invalidBody || !s.requests))) {
+    process.exitCode = 1
+  }
 }
 
 main().catch((err) => {

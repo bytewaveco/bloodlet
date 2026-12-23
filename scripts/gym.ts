@@ -28,6 +28,7 @@ interface BuilderReport {
   coldStartMs: number
   passed: number
   failed: number
+  success: boolean
   total: number
   categories: Record<string, { passed: number; total: number }>
   failures: Array<{ category: string; title: string; reason: string }>
@@ -117,7 +118,12 @@ async function runConformanceFor(builder: BuilderId, proxyTargetUrl: string): Pr
       }
     }
 
+    const success = res.code === 0 && parsed.success === true && failed === 0 && passed > 0
+    if (!success && failed === 0) {
+      console.error(`[${builder}] Vitest exited ${res.code}, ${passed} tests passed`, res.stderr, parsed.testResults.map((r: { message?: string }) => r.message))
+    }
     return {
+      success,
       builder,
       mode: server.mode,
       buildMs: metrics.buildMs,
@@ -197,7 +203,7 @@ function printScorecard(reports: BuilderReport[]) {
 }
 
 async function main() {
-  const builders = parseBuilders(['nitro', 'vite', 'blood'])
+  const builders = parseBuilders()
   const reports: BuilderReport[] = []
   const upstream = await startProxyUpstream()
 
@@ -219,6 +225,7 @@ async function main() {
     JSON.stringify({ timestamp: new Date().toISOString(), reports }, null, 2) + '\n',
   )
   console.log(`\nSaved scorecard to ${outPath}`)
+  if (reports.some((report) => !report.success)) process.exitCode = 1
 }
 
 main().catch((err) => {

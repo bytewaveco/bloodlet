@@ -1,3 +1,7 @@
+priv fn label() -> str {
+    "bloodlet-native"
+}
+
 pub fn handle(_req: NativeRequest) -> NativeResponse {
-    NativeResponse.json(200u16, "{\"ok\":true,\"engine\":\"bloodlet-native\"}")
+    NativeResponse.json(200u16, "{\"ok\":true,\"engine\":\"${label()}\"}")
 }

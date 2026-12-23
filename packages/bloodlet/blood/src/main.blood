@@ -103,6 +103,9 @@ priv fn run_server() needs {
     }
     let port: u16 = parse_port_strict(port_str)?
     let worker_count: u64 = resolve_worker_count(workers_str)
+    if worker_count > 1u64 {
+        std.sys.Stdio.eprintln("bloodlet: memory storage is local to each worker. For shared data, configure a nitro.kv mount with driver fs-lite.")
+    }
     let addr_bits: u32 = parse_ipv4_bits_strict(host_str)?
     let reuse_port: bool = env_flag("BLOODLET_REUSEPORT")
     let drain_ms: u64 = std.num.clamp(parse_u64_or(std.sys.Env.var("BLOODLET_DRAIN_MS") ?? "5000", 5000u64), 100u64, 60_000u64)

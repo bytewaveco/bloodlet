@@ -266,7 +266,37 @@ async function verifyMultiWorkerPool() {
     if (!metricsText.includes('bloodlet_workers 2')) {
       throw new Error(`Expected bloodlet_workers 2 in metrics, got:\n${metricsText}`)
     }
-    console.log(`   ✓ Multi-worker round-robin distributed requests across 2 worker PIDs (${Array.from(pids).join(', ')}).`)
+    // Keep one request in flight. Sequential short requests should use the idle worker.
+    const stream = await fetch(`${server.baseUrl}/api/sse-cancel`)
+    try {
+      const busy = Number(stream.headers.get('x-worker-pid'))
+      if (!pids.has(busy)) throw new Error('Missing streaming worker PID')
+      for (let i = 0; i < 4; i++) {
+        const { pid } = await (await fetch(`${server.baseUrl}/api/worker-pid`)).json()
+        if (!pids.has(pid) || pid === busy) throw new Error('Expected dispatch to the idle worker')
+      }
+    } finally {
+      await stream.body?.cancel()
+    }
+    const key = `shared-${server.pid}`
+    const value = { written: Date.now() }
+    const write = await fetch(`${server.baseUrl}/api/storage`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key, value }),
+    })
+    if (!write.ok) throw new Error(`Storage write failed with ${write.status}`)
+    const readers = new Set<number>()
+    for (let i = 0; i < 8; i++) {
+      const read = await fetch(`${server.baseUrl}/api/storage?key=${key}`)
+      const pid = Number(read.headers.get('x-worker-pid'))
+      if (!pids.has(pid) || (await read.json()).value?.written !== value.written) {
+        throw new Error(`Worker ${pid} did not read the shared storage write`)
+      }
+      readers.add(pid)
+    }
+    if (readers.size < 2) throw new Error('Shared storage check did not reach both workers')
+    console.log(`   ✓ Both worker PIDs read the same storage write (${Array.from(readers).join(', ')}).`)
   } finally {
     await server.stop()
   }

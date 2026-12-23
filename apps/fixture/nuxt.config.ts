@@ -35,8 +35,8 @@ export default defineNuxtConfig({
     features: {
       websocket: true,
     },
-    storage: {
-      data: { driver: 'memory' },
+    kv: {
+      data: { driver: 'fs-lite', base: '.data/data' },
       plugin: { driver: 'memory' },
     },
   },

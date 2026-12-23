@@ -6,7 +6,7 @@
 
 `nuxt build` (and `nuxt generate`) emits:
 - `public/` — static client assets (`/_nuxt/*`, `public/*`, prerendered HTML) plus build-time Brotli sidecars (`*.br`) for compressible assets (`256 B`–`1 MiB`).
-- `server/bloodlet` — self-contained native Blood binary (copied from prebuilt base binary, or freshly compiled with `--opt 3 --lto thin` when `server/**/*.blood` endpoints exist).
+- `server/bloodlet` — self-contained native Blood binary (compiled with `--opt 3 --lto thin` when native endpoints exist or no prebuilt base binary is available).
 - `server/start.mjs` — standalone Node launcher that spawns `./bloodlet` with `BLOODLET_MANIFEST=../blood/manifest.json` and forwards signals.
 - `server/worker.mjs` — thin multiplexed `AF_UNIX` worker connecting to Bloodlet and running `./index.mjs`.
 - `server/index.mjs` — Vite-compiled Web-standard `{ fetch }` Nuxt 5 SSR + server handler bundle (optional for pure `nuxt generate` outputs).
@@ -22,7 +22,7 @@
 4. **SWR cache (`routeRules.*.swr`)** — fresh hits served directly from pre-encoded wire buffers; stale hits served immediately while triggering a single-flight background refresh (`BG_SWR_BIT` request ID).
 5. **Opt-in native `.blood` endpoints** — dispatched synchronously via `dispatch_generated_native_route` with zero JS and zero IPC.
 6. **RFC 6455 WebSockets** — upgraded natively in Blood (`http.websocket_accept_key`, `http.ws_decode_frame`, `http.ws_encode_frame_into`) and bridged to worker `defineWebSocketHandler` hooks.
-7. **Reverse proxy (`routeRules.*.proxy`) & dynamic SSR / JS `server/` routes** — multiplexed over non-blocking `AF_UNIX` sockets to the supervised worker pool (round-robin).
+7. **Reverse proxy (`routeRules.*.proxy`) & dynamic SSR / JS `server/` routes** — multiplexed over non-blocking `AF_UNIX` sockets to the supervised worker pool (least in-flight requests, round-robin for ties).
 
 ## Multiplexed Binary `AF_UNIX` Protocol (v2)
 

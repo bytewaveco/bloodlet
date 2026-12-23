@@ -451,7 +451,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
   // Validate configured nitro.storage mounts (fail loudly on unsupported external drivers like redis!)
   const storageMounts: Array<{ base: string; driver: string; dir?: string; assets?: Record<string, string> }> = []
   const nitroOpts = (nuxt.options.nitro || {}) as Record<string, any>
-  const rawStorage = (nitroOpts.storage || nitroOpts.kv || {}) as Record<string, any>
+  const rawStorage = { ...nitroOpts.storage, ...nitroOpts.kv } as Record<string, any>
   for (const [base, cfg] of Object.entries(rawStorage)) {
     if (!cfg) continue
     const driver = String(cfg.driver || 'memory')
@@ -466,7 +466,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
       storageMounts.push({
         base,
         driver: 'fs-lite',
-        dir: resolve(nuxt.options.rootDir, String(cfg.base || '.data/' + base)),
+        dir: String(cfg.base || '.data/' + base),
       })
     } else {
       storageMounts.push({ base, driver: 'memory' })
@@ -1209,31 +1209,20 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
     const publicFiles = rawPublicFiles.filter((f) => !f.endsWith('.br'))
     await precompressPublicBrotli(publicDir, publicFiles)
 
-    if (nativeBloodRoutes.length > 0) {
+    const configuredBin = process.env.BLOODLET_SERVER_BIN || process.env.BLOOD_SERVER_BIN
+    const sourceBin = configuredBin || DEFAULT_BLOOD_BIN
+    if (nativeBloodRoutes.length === 0 && (configuredBin || existsSync(sourceBin))) {
+      if (!existsSync(sourceBin)) throw new Error(`[bloodlet] Configured binary not found: ${sourceBin}`)
+      await copyFile(sourceBin, bundledBinary)
+    } else {
       await compileNativeBloodBinary({
         bloodPkgDir: BLOOD_PKG_DIR,
         stagingDir: resolve(nuxt.options.buildDir, 'bloodlet-native-build'),
         outBinary: bundledBinary,
         routes: nativeBloodRoutes,
       })
-      await chmod(bundledBinary, 0o755)
-    } else {
-      const configuredBin = process.env.BLOODLET_SERVER_BIN || process.env.BLOOD_SERVER_BIN
-      const sourceBin =
-        configuredBin && existsSync(configuredBin)
-          ? configuredBin
-          : existsSync(DEFAULT_BLOOD_BIN)
-            ? DEFAULT_BLOOD_BIN
-            : null
-      if (!sourceBin) {
-        throw new Error(
-          `[bloodlet] Native bloodlet binary not found (checked BLOODLET_SERVER_BIN and ${DEFAULT_BLOOD_BIN}). ` +
-            `Build it with \`pnpm build:blood\` or set \`BLOODLET_SERVER_BIN\`.`,
-        )
-      }
-      await copyFile(sourceBin, bundledBinary)
-      await chmod(bundledBinary, 0o755)
     }
+    await chmod(bundledBinary, 0o755)
 
     // Relocatable manifest: all paths are relative to `<outputDir>/blood/manifest.json`!
     const manifest = {

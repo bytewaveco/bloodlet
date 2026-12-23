@@ -27,6 +27,6 @@ export default defineHandler((event) => {
     },
   })
   return new Response(stream, {
-    headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+    headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-worker-pid': String(process.pid) },
   })
 })

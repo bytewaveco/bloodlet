@@ -1,5 +1,19 @@
 # Configuration & Deployment
 
+## Build requirements
+
+The local tarball includes Blood source and its dependency lockfile. Install Blood 0.0.19 or set `BLOOD_CLI_BIN` to its absolute path. Source builds run `blood pkg fetch` before compilation. The first build needs Git and network access to fetch the locked dependencies.
+
+On Apple Silicon, install the Xcode Command Line Tools. On Linux use Clang 19 and LLD 19. Clang 16 failed to compile the generated LLVM IR in our ARM64 tests. These commands install the prerequisites on Debian 12.
+
+```sh
+apt-get update
+apt-get install -y --no-install-recommends clang-19 lld-19 libc6-dev git ca-certificates
+export PATH="/usr/lib/llvm-19/bin:$PATH"
+```
+
+A build without native routes can instead use `BLOODLET_SERVER_BIN` pointing to a compatible executable built with `pnpm build:blood`. Keep this override out of the deployed environment so the launcher uses the bundled executable.
+
 ## Environment variables
 
 | Variable | Default | Description |
@@ -31,6 +45,35 @@ or directly via the native binary:
 ```sh
 BLOODLET_MANIFEST=.output/blood/manifest.json .output/server/bloodlet
 ```
+
+## Shared storage
+
+Each Node worker has its own memory store, including the default cache. A restart drops that worker's in-memory state. Bloodlet prints a reminder when starting more than one worker.
+
+For read-after-write consistency on one host, configure the mounts used by your handlers in `nuxt.config.ts`. The following example shares `useStorage('data')` between workers.
+
+```ts
+export default defineNuxtConfig({
+  server: { builder: 'bloodlet' },
+  nitro: {
+    kv: {
+      data: { driver: 'fs-lite', base: '.data/data' },
+    },
+  },
+})
+```
+
+Relative paths resolve from the server's working directory at runtime. For containers, use an absolute path on a writable volume. File writes use atomic replacement. Concurrent read-modify-write operations still need separate coordination. Use a distinct directory for each mount and each application.
+
+## Compatibility
+
+| Feature | Support |
+| --- | --- |
+| Nuxt 5.0.0-alpha.0 SSR, TypeScript routes, middleware, plugins and tasks | Covered by the fixture |
+| Native handlers | Compiled for production. Dev warns about them. JS middleware does not run on these routes. |
+| Storage | `memory` per worker, `fs` and `fs-lite` on a shared filesystem. `nitro.kv` takes precedence over matching legacy `nitro.storage` entries. |
+| Cached handlers | Buffered responses, including binary bodies. Use ordinary handlers for live streams. |
+| Deployment | Long-lived Linux or macOS hosts with Node. Build a separate binary for each platform. |
 
 ## Preset policy
 

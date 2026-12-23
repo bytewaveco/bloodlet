@@ -499,6 +499,23 @@ describe(`Nuxt 5 Server Conformance [${BUILDER}]`, () => {
   })
 
   describe.runIf(BUILDER === 'blood')('13. Bloodlet Native Features', () => {
+    it('preserves native helper names in literals and isolates same-named helpers', async () => {
+      const res = await req('/api/native-label')
+      expect(res.status).toBe(200)
+      expect(await res.text()).toBe('https://example.com/NativeRequest/label')
+    })
+
+    it('preserves cached binary Response bytes, status and headers on miss and hit', async () => {
+      const first = await req('/api/cached-binary')
+      const second = await req('/api/cached-binary')
+      for (const res of [first, second]) {
+        expect(res.status).toBe(201)
+        expect(res.headers.get('content-type')).toBe('application/octet-stream')
+        expect(res.headers.get('x-handler-call')).toBe('1')
+        expect([...new Uint8Array(await res.arrayBuffer())]).toEqual([0, 255, 128, 65])
+      }
+    })
+
     it('serves compiled native .blood endpoint GET /api/native-ping', async () => {
       const res = await req('/api/native-ping')
       expect(res.status).toBe(200)

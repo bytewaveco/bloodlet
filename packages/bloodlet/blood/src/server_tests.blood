@@ -1,6 +1,6 @@
 namespace bloodlet
 
-test "manifest parsing, relative resolution, header validation, and preencoding" {
+test "manifest paths, public files and route rules" {
     let raw: str = "{\"baseURL\":\"/\",\"ssr\":true,\"publicDir\":\"../public\",\"workerEntry\":\"../server/worker.mjs\",\"publicFiles\":[\"/hello.txt\",\"/hello.txt.br\",\"/prerendered/index.html\"],\"routeRules\":{\"/old\":{\"redirect\":\"/new\"},\"/legacy/**\":{\"redirect\":{\"to\":\"/items/**\",\"status\":301}},\"/api/cached\":{\"swr\":60},\"/proxy/**\":{\"proxy\":\"http://127.0.0.1:9999/**\"},\"/hdr\":{\"headers\":{\"x-ok\":\"1\",\"x-bad\":\"a\\r\\nb\",\"content-length\":\"99\"}}}}"
     let m: Manifest = parse_manifest_at(raw, "/app/.output/blood/manifest.json")?
     assert m.public_dir == "/app/.output/public"
@@ -22,7 +22,9 @@ test "manifest parsing, relative resolution, header validation, and preencoding"
         path: "/legacy/42",
         query: "a=1",
     }) == "/items/42?a=1"
+}
 
+test "preencoded static variants and prerender aliases" {
     let entry: StaticEntry = preencode_static_entry(
         "text/plain; charset=utf-8",
         "public, max-age=0",
@@ -42,7 +44,7 @@ test "manifest parsing, relative resolution, header validation, and preencoding"
     assert aliases.lookup("/prerendered/") == Option.Some("/prerendered/index.html")
 }
 
-test "security guards, range, encoding q-values, native routes, and wire frames" {
+test "dot segments and framing headers" {
     assert has_dot_segment("/api/admin/..")
     assert has_dot_segment("/api/admin/%2e%2e")
     assert has_dot_segment("/api/admin/%2E%2E/secret")
@@ -54,12 +56,16 @@ test "security guards, range, encoding q-values, native routes, and wire frames"
     assert !is_safe_header("x-custom", "bad\r\nSet-Cookie: x=1")
     assert !is_safe_header("content-length", "10")
     assert !is_safe_header("Transfer-Encoding", "chunked")
+}
 
+test "compression preferences with q-values" {
     assert accepts_encoding_value("gzip, br", "br")
     assert accepts_encoding_value("gzip;q=0.5, br;q=1.0", "gzip")
     assert !accepts_encoding_value("gzip;q=0, br;q=1", "gzip")
     assert !accepts_encoding_value("br;q=0.000", "br")
+}
 
+test "strip proxy headers while preserving ordinary headers" {
     let raw_hdrs: Vec<u8> = std.bytes.of_str("Host: example.com\r\nX-Forwarded-For: 1.2.3.4\r\nX-Custom: ok\r\n")
     let stripped: Option<Vec<u8>> = strip_untrusted_proxy_headers(raw_hdrs.view_of())
     assert stripped.is_some()
@@ -72,15 +78,21 @@ test "security guards, range, encoding q-values, native routes, and wire frames"
 
     let clean_hdrs: Vec<u8> = std.bytes.of_str("Host: example.com\r\nX-Custom: ok\r\n")
     assert strip_untrusted_proxy_headers(clean_hdrs.view_of()).is_none()
+}
 
+test "bounded, unsatisfiable and suffix byte ranges" {
     assert parse_byte_range("bytes=0-4", 10u64) == ByteRange.Valid { start: 0u64, end: 4u64 }
     assert parse_byte_range("bytes=20-30", 10u64) == ByteRange.Unsatisfiable
     assert parse_byte_range("bytes=-3", 10u64) == ByteRange.Valid { start: 7u64, end: 9u64 }
+}
 
+test "native route parameter extraction" {
     let params: Map<str, str> = Map.new()
     assert match_native_route("/api/native-items/:id", "/api/native-items/42", mut params)
     assert params.lookup("id") == Option.Some("42")
+}
 
+test "worker request frame layout" {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let target: Vec<u8> = std.bytes.of_str("/api/ping")
     encode_worker_request(mut buf, 1u8, 42u32, 0u8, target.view_of(), [], [])

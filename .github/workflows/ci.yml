@@ -6,35 +6,33 @@ on:
   pull_request:
 
 jobs:
-  verify-ts-and-nitro-baseline:
-    runs-on: ubuntu-latest
+  verify:
+    runs-on: ubuntu-24.04
+    container: node:24-bookworm-slim
     steps:
+      - name: Install Linux build dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends clang-19 lld-19 libc6-dev git ca-certificates curl
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+          npm install --global pnpm@11.11.0
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build bloodlet TypeScript package
-        run: pnpm build:pkg
-
-      - name: Verify bloodlet npm pack contents
-        run: cd packages/bloodlet && pnpm pack --dry-run
-
-      - name: Run Nuxt 5 conformance baseline (Nitro)
-        run: GYM_BUILDERS=nitro pnpm gym
-
-      - name: Verify unsupported preset guard (bloodlet)
+      - name: Install Blood 0.0.19
+        working-directory: ${{ runner.temp }}
         run: |
-          if GYM_BUILDER=blood NITRO_PRESET=cloudflare-pages pnpm --filter gym-fixture build; then
-            echo "Expected build to reject cloudflare-pages preset"
-            exit 1
-          fi
+          archive=blood-0.0.19-linux-x86_64.tar.gz
+          curl --fail --location --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.19/$archive"
+          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  $archive" | sha256sum --check
+          mkdir toolchain
+          tar -xzf "$archive" -C toolchain
+          echo "$PWD/toolchain" >> "$GITHUB_PATH"
+          toolchain/blood --version
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:pkg
+      - run: pnpm test:consumer
+      - run: pnpm test:blood
+      - run: pnpm build:blood
+      - run: GYM_BUILDERS=nitro,blood pnpm gym
+      - run: pnpm test:extras

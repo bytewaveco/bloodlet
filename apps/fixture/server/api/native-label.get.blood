@@ -1,0 +1,8 @@
+priv fn label() -> str {
+    "label"
+}
+
+pub fn handle(_req: NativeRequest) -> NativeResponse {
+    let text: str = "https://example.com/NativeRequest/${label()}"
+    NativeResponse.text(200u16, text)
+}

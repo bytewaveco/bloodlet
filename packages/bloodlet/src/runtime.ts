@@ -52,7 +52,7 @@ export function initBloodStorage(mounts: BloodStorageMount[] = []): Storage {
     if (m.driver === 'assets' && m.assets) {
       _rootStorage.mount(m.base, createAssetsDriver(m.assets) as any)
     } else if ((m.driver === 'fs' || m.driver === 'fs-lite') && m.dir) {
-      _rootStorage.mount(m.base, fsLiteDriver({ base: m.dir }))
+      _rootStorage.mount(m.base, fsLiteDriver({ base: m.dir, atomic: true }))
     } else {
       _rootStorage.mount(m.base, memoryDriver())
     }
@@ -241,6 +241,14 @@ export function defineCachedFunction<T extends (...args: any[]) => any>(
   }
 }
 
+interface CachedHandlerValue {
+  body: unknown
+  status: number
+  headers: Array<[string, string]>
+  // unstorage drivers can serialize entries as JSON. Keep bytes out of UTF-8.
+  encoding?: 'base64'
+}
+
 export function defineCachedHandler<T = any>(
   handler: (event: any) => T | Promise<T>,
   opts: CacheOptions = {},
@@ -279,13 +287,9 @@ export function defineCachedHandler<T = any>(
       varySuffix = '\0' + opts.varies.map((h) => `${h.toLowerCase()}=${event.req.headers.get(h) || ''}`).join('\0')
     }
     const rawKey = opts.getKey ? String(await opts.getKey(event)) : `${urlPath}${varySuffix}`
-    const key = hashCacheKey(group, name, rawKey)
+    const key = hashCacheKey(group, name, `v2\0${rawKey}`)
     const now = Date.now()
-    const cached = (await storage.getItem(key)) as StoredCacheEntry<{
-      body: any
-      status: number
-      headers: Array<[string, string]>
-    }> | null
+    const cached = (await storage.getItem(key)) as StoredCacheEntry<CachedHandlerValue> | null
 
     const refresh = () => {
       let pending = _inflightCache.get(key)
@@ -294,7 +298,7 @@ export function defineCachedHandler<T = any>(
           .then(() => handler(event))
           .then(async (result) => {
             let status = event.res?.status || 200
-            let body: any = result
+            let body: unknown = result
             const headers: Array<[string, string]> = []
             let hasSetCookie = false
             let isPrivateOrNoStore = false
@@ -319,11 +323,19 @@ export function defineCachedHandler<T = any>(
             }
             if (result instanceof Response) {
               status = result.status
-              body = await result.text()
+              body = await result.arrayBuffer()
               result.headers.forEach((v, k) => recordHeader(k, v))
+              for (const cookie of result.headers.getSetCookie()) event.res.headers.append('set-cookie', cookie)
             }
 
-            const value = { body, status, headers }
+            const value: CachedHandlerValue = { body, status, headers }
+            if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+              const bytes = body instanceof ArrayBuffer
+                ? Buffer.from(body)
+                : Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+              value.encoding = 'base64'
+              value.body = bytes.toString('base64')
+            }
             // Only store cacheable 2xx responses without Set-Cookie or private/no-store
             if (status >= 200 && status < 300 && !hasSetCookie && !isPrivateOrNoStore) {
               const ts = Date.now()
@@ -347,14 +359,14 @@ export function defineCachedHandler<T = any>(
       return pending
     }
 
-    const applyAndReturn = (val: { body: any; status: number; headers: Array<[string, string]> }) => {
+    const applyAndReturn = (val: CachedHandlerValue) => {
       if (event.res) {
         event.res.status = val.status
         for (const [k, v] of val.headers) {
           event.res.headers.set(k, v)
         }
       }
-      return val.body
+      return val.encoding === 'base64' ? Buffer.from(val.body as string, 'base64') : val.body
     }
 
     if (cached && (!opts.integrity || cached.integrity === opts.integrity)) {

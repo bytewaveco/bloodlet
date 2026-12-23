@@ -27,13 +27,14 @@ export async function ensureLargeFixtureAsset(): Promise<string> {
   return filePath
 }
 
-export function parseBuilders(fallback: BuilderId[] = ['nitro', 'vite', 'blood']): BuilderId[] {
+export function parseBuilders(fallback: BuilderId[] = ['nitro', 'blood']): BuilderId[] {
   const raw = process.env.GYM_BUILDERS
   if (!raw) return fallback
-  return raw
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s): s is BuilderId => s === 'nitro' || s === 'vite' || s === 'blood')
+  return raw.split(',').map((value) => {
+    const id = value.trim()
+    if (id === 'nitro' || id === 'vite' || id === 'blood') return id
+    throw new Error(`Unknown GYM_BUILDERS entry "${id}". Expected nitro, vite or blood.`)
+  })
 }
 
 export function outputDirFor(builder: BuilderId): string {
@@ -162,19 +163,11 @@ export async function startBuiltServer(
   let mode = 'node'
 
   const bundledBloodBin = resolve(outputDir, 'server/bloodlet')
-  const defaultBloodBin = resolve(ROOT_DIR, 'packages/bloodlet/blood/bloodlet')
-  const resolvedBloodBin =
-    (existsSync(bundledBloodBin) ? bundledBloodBin : null) ||
-    process.env.BLOODLET_SERVER_BIN ||
-    process.env.BLOOD_SERVER_BIN ||
-    (existsSync(defaultBloodBin) ? defaultBloodBin : null)
-
-  if (builder === 'blood' && resolvedBloodBin && existsSync(resolvedBloodBin)) {
-    cmd = resolvedBloodBin
+  if (builder === 'blood') {
+    if (!existsSync(bundledBloodBin)) throw new Error(`Missing built binary: ${bundledBloodBin}`)
+    cmd = bundledBloodBin
     args = []
     mode = 'bloodlet'
-  } else if (builder === 'blood') {
-    mode = 'bloodlet-fallback(node)'
   }
 
   const start = performance.now()
