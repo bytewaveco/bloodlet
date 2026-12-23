@@ -1,0 +1,114 @@
+namespace bloodlet
+
+pub struct NativeRequest {
+    pub method: http.Method,
+    pub path: str,
+    pub query: str,
+    pub params: Map<str, str>,
+    pub raw_headers: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+pub struct NativeResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub headers: Vec<HeaderPair>,
+    pub body: Vec<u8>,
+}
+
+pub fn NativeResponse.json(status: u16, body: str) -> NativeResponse {
+    NativeResponse {
+        status,
+        content_type: "application/json; charset=utf-8",
+        headers: [],
+        body: std.bytes.of_str(body),
+    }
+}
+
+pub fn NativeResponse.text(status: u16, body: str) -> NativeResponse {
+    NativeResponse {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        headers: [],
+        body: std.bytes.of_str(body),
+    }
+}
+
+pub fn NativeResponse.bytes(status: u16, content_type: str, move body: Vec<u8>) -> NativeResponse {
+    NativeResponse {
+        status,
+        content_type: content_type.clone(),
+        headers: [],
+        body: move body,
+    }
+}
+
+pub fn NativeResponse.with_header(move res: NativeResponse, name: str, value: str) -> NativeResponse {
+    res.headers.push(HeaderPair { name: name.clone(), value: value.clone() })
+    res
+}
+
+pub fn make_native_request(
+    method: http.Method,
+    path: str,
+    query: str,
+    move params: Map<str, str>,
+    raw_headers: [u8],
+    body: [u8],
+) -> NativeRequest {
+    NativeRequest {
+        method,
+        path: path.clone(),
+        query: query.clone(),
+        params: move params,
+        raw_headers: copy_slice_to_vec(raw_headers),
+        body: copy_slice_to_vec(body),
+    }
+}
+
+pub fn NativeRequest.param(req: NativeRequest, name: str) -> Option<str> {
+    req.params.lookup(name)
+}
+
+pub fn NativeRequest.header(req: NativeRequest, name: str) -> Option<str> {
+    extract_header_value(req.raw_headers.view_of(), 0u64, req.raw_headers.len(), name)
+}
+
+pub fn match_native_route(pattern: str, path: str, mut params: Map<str, str>) -> bool {
+    if !pattern.contains(":") && !pattern.contains("*") {
+        return pattern == path
+    }
+    let pat_segs: Vec<str> = pattern.split("/")
+    let path_segs: Vec<str> = path.split("/")
+    let pi: u64 = 0u64
+    while pi < pat_segs.len() {
+        let pseg: str = pat_segs[pi]
+        if pseg.starts_with("**") {
+            let pname: str = if pseg.len() > 3u64 && pseg.starts_with("**:") {
+                pseg[3u64..pseg.len()].clone()
+            } else {
+                "_"
+            }
+            let rest_parts: Vec<str> = []
+            for j in pi..path_segs.len() {
+                rest_parts.push(path_segs[j].clone())
+            }
+            params.insert(pname, std.text.join(rest_parts, "/"))
+            return true
+        }
+        if pi >= path_segs.len() {
+            return false
+        }
+        if pseg.starts_with(":") {
+            let pname: str = pseg[1u64..pseg.len()].clone()
+            if path_segs[pi].is_empty() {
+                return false
+            }
+            params.insert(pname, path_segs[pi].clone())
+        } else if pseg != path_segs[pi] {
+            return false
+        }
+        pi += 1u64
+    }
+    pi == path_segs.len()
+}

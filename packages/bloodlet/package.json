@@ -1,0 +1,33 @@
+{
+  "name": "bloodlet",
+  "version": "0.1.0",
+  "description": "Native Blood HTTP/1.1 + WebSocket server engine for Nuxt 5 — an experimental, MIT-licensed homage to Nuxt, Nitro, and Blood.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bytewaveco/bloodlet.git",
+    "directory": "packages/bloodlet"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./runtime": "./src/runtime.ts"
+  },
+  "files": [
+    "src",
+    "blood/package.blood",
+    "blood/package.lock",
+    "blood/src",
+    "blood/PROTOCOL.md"
+  ],
+  "dependencies": {
+    "@nuxt/kit": "5.0.0-alpha.0",
+    "@nuxt/vite-server": "5.0.0-alpha.0",
+    "h3": "^2.1.2",
+    "hookable": "^6.1.2",
+    "unstorage": "2.0.0-beta.0"
+  },
+  "peerDependencies": {
+    "nuxt": "^5.0.0-alpha.0"
+  }
+}

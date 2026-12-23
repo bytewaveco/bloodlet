@@ -1,0 +1,2178 @@
+namespace bloodlet
+
+priv const TOKEN_LISTENER: u64 = 1u64
+priv const TOKEN_SIGNAL: u64 = 2u64
+priv const TOKEN_WORKER_BASE: u64 = 16u64
+priv const TOKEN_CLIENT_BASE: u64 = 1024u64
+priv const MAX_CLIENTS: u64 = 4096u64
+priv const READ_CHUNK: u64 = 65536u64
+priv const FILE_STREAM_CHUNK: u64 = 65536u64
+priv const MAX_HEAD_BYTES: u64 = 65536u64
+priv const MAX_BODY_BYTES: u64 = 16_777_216u64
+priv const MAX_WS_FRAME_BYTES: u64 = 1_048_576u64
+priv const MIN_DYN_GZIP_BYTES: u64 = 512u64
+priv const IDLE_TIMEOUT_NS: u64 = 60_000_000_000u64
+priv const DRAIN_TIMEOUT_NS: u64 = 500_000_000u64
+priv const BG_SWR_BIT: u32 = 0x8000_0000u32
+
+// Blood -> Worker frame kinds
+priv const B2W_HTTP: u8 = 1u8
+priv const B2W_PROXY: u8 = 2u8
+priv const B2W_WS_OPEN: u8 = 5u8
+priv const B2W_WS_MSG: u8 = 6u8
+priv const B2W_WS_CLOSE: u8 = 7u8
+
+// Worker -> Blood frame kinds
+priv const W2B_FULL: u8 = 1u8
+priv const W2B_STREAM_HEAD: u8 = 2u8
+priv const W2B_STREAM_CHUNK: u8 = 3u8
+priv const W2B_STREAM_END: u8 = 4u8
+priv const W2B_WS_ACCEPT: u8 = 5u8
+priv const W2B_WS_MSG: u8 = 6u8
+priv const W2B_WS_CLOSE: u8 = 7u8
+priv const W2B_WS_REJECT: u8 = 8u8
+
+pub struct RuntimeOptions {
+    pub worker_bin: str,
+    pub worker_entry: str,
+    pub sock_path: str,
+    pub enable_metrics: bool = false,
+    pub enable_access_log: bool = false,
+    pub trust_proxy: bool = false,
+}
+
+@derive(Copy)
+priv struct ServerMetrics {
+    priv requests_total: u64 = 0u64,
+    priv static_hits: u64 = 0u64,
+    priv swr_hits: u64 = 0u64,
+    priv native_hits: u64 = 0u64,
+    priv worker_requests: u64 = 0u64,
+    priv worker_restarts: u64 = 0u64,
+    priv active_clients: u64 = 0u64,
+}
+
+priv struct SwrWireEntry {
+    priv wire_get: Vec<u8>,
+    priv wire_head: Vec<u8>,
+    priv wire_get_gzip: Option<Vec<u8>>,
+    priv stale_at_ns: u64,
+    priv swr_secs: u64,
+    priv swr_stale: bool,
+    priv revalidating: bool,
+}
+
+priv struct BgSwrFlight {
+    priv key: str,
+    priv rules: MatchedRules,
+    priv origin: Option<str>,
+    priv swr_secs: u64,
+    priv swr_stale: bool,
+}
+
+priv linear struct ClientSlot {
+    priv fd: Option<std.os.Fd>,
+    priv file_fd: Option<std.os.Fd>,
+    priv file_offset: u64,
+    priv file_remaining: u64,
+    priv gen: u32,
+    priv rx: std.bytes.Bytes,
+    priv rx_off: u64,
+    priv tx: std.bytes.Bytes,
+    priv tx_off: u64,
+    priv last_activity_ns: u64,
+    priv interest_writable: bool,
+    priv waiting_worker: bool,
+    priv pending_worker_idx: u64,
+    priv streaming: bool,
+    priv ws_mode: bool,
+    priv ws_worker_idx: u64,
+    priv ws_accept: str,
+    priv close_after_write: bool,
+    priv pending_is_head: bool,
+    priv pending_accept_gzip: bool,
+    priv pending_rules: MatchedRules,
+    priv pending_origin: Option<str>,
+    priv pending_swr_key: Option<str>,
+}
+
+pub linear struct WorkerHandle {
+    pub fd: std.os.Fd,
+    pub child: std.sys.IoChild,
+}
+
+priv linear struct WorkerSlot {
+    priv fd: std.os.Fd,
+    priv child: std.sys.IoChild,
+    priv rx: std.bytes.Bytes,
+    priv rx_off: u64,
+    priv tx: std.bytes.Bytes,
+    priv tx_off: u64,
+    priv interest_writable: bool,
+}
+
+priv fn client_slot_new(now_ns: u64) -> ClientSlot {
+    ClientSlot {
+        fd: Option.None,
+        file_fd: Option.None,
+        file_offset: 0u64,
+        file_remaining: 0u64,
+        gen: 1u32,
+        rx: std.bytes.Bytes.with_capacity(4096u64),
+        rx_off: 0u64,
+        tx: std.bytes.Bytes.with_capacity(4096u64),
+        tx_off: 0u64,
+        last_activity_ns: now_ns,
+        interest_writable: false,
+        waiting_worker: false,
+        pending_worker_idx: 0u64,
+        streaming: false,
+        ws_mode: false,
+        ws_worker_idx: 0u64,
+        ws_accept: "",
+        close_after_write: false,
+        pending_is_head: false,
+        pending_accept_gzip: false,
+        pending_rules: MatchedRules {},
+        pending_origin: Option.None,
+        pending_swr_key: Option.None,
+    }
+}
+
+priv fn client_slot_drop(move s: ClientSlot) needs { std.sys.Net, std.sys.Fs } {
+    let ClientSlot { fd, file_fd, .. } = move s
+    match move file_fd {
+        .Some(ff) => std.sys.Fs.close_quiet(move ff),
+        .None => (),
+    }
+    match move fd {
+        .Some(f) => std.sys.Net.close_quiet(move f),
+        .None => (),
+    }
+}
+
+priv fn worker_slot_drop(move w: WorkerSlot) needs { std.sys.Net, std.sys.Process } {
+    let WorkerSlot { fd, child, .. } = move w
+    std.sys.Net.close_quiet(move fd)
+    child.abort()
+}
+
+pub fn spawn_single_worker(
+    uds_listener: std.os.Fd,
+    worker_bin: str,
+    worker_entry: str,
+    sock_path: str,
+) -> WorkerHandle needs { std.sys.Process, std.sys.Unix } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.Command {
+        program: worker_bin.clone(),
+        args: [worker_entry.clone(), sock_path.clone()],
+        cwd: "",
+        env: Option.None,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0u64,
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+    match (try std.sys.Unix.accept(uds_listener)) {
+        .Ok(fd) => WorkerHandle { fd: move fd, child: move child },
+        .Err(err) => {
+            child.abort()
+            fail err
+        },
+    }
+}
+
+@inline
+pub fn read_u16_le(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16()) | (b[off + 1u64].to_u16() << 8u16)
+}
+
+@inline
+pub fn read_u32_le(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32())
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@inline
+pub fn method_to_code(m: http.Method) -> u8 {
+    match m {
+        http.Method.Get => 0u8,
+        http.Method.Head => 1u8,
+        http.Method.Post => 2u8,
+        http.Method.Put => 3u8,
+        http.Method.Patch => 4u8,
+        http.Method.Delete => 5u8,
+        http.Method.Options => 6u8,
+        _ => 0u8,
+    }
+}
+
+priv fn compact_bytes(mut b: std.bytes.Bytes, off: u64) -> u64 {
+    let len: u64 = b.len()
+    if off == 0u64 {
+        return 0u64
+    }
+    if off >= len {
+        b.clear()
+        return 0u64
+    }
+    let rem: u64 = len - off
+    if off >= 4096u64 && off >= rem {
+        b.copy_within(0u64, off, rem)
+        b.truncate(rem)
+        return 0u64
+    }
+    off
+}
+
+priv fn update_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    token: u64,
+    want_writable: bool,
+    cur_writable: bool,
+) -> bool needs { std.sys.Poll } {
+    if want_writable == cur_writable {
+        return cur_writable
+    }
+    let interest: std.sys.Interest = if want_writable {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    match (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, interest)) {
+        .Ok(()) => want_writable,
+        .Err(_) => cur_writable,
+    }
+}
+
+priv fn escape_redirect_attr(location: str) -> str {
+    let s: str = location.replace("\"", "%22")
+    let s2: str = s.replace("'", "%27")
+    let s3: str = s2.replace("<", "%3C")
+    let s4: str = s3.replace(">", "%3E")
+    s4.replace("&", "%26")
+}
+
+priv fn write_redirect_wire(
+    mut tx: std.bytes.Bytes,
+    target: str,
+    status: u16,
+    headers: [HeaderPair],
+    is_head: bool,
+    close: bool,
+) {
+    let escaped: str = escape_redirect_attr(target)
+    let html: str = "<!DOCTYPE html><html><head><meta http-equiv=\"refresh\" content=\"0; url=${escaped}\"></head></html>"
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(status.to_u64())
+    tx.push_byte(32u8)
+    tx.push_str(http.reason(status))
+    tx.push_str("\r\nLocation: ")
+    tx.push_str(target)
+    tx.push_str("\r\nContent-Type: text/html; charset=utf-8\r\n")
+    for i in 0u64..headers.len() {
+        tx.push_str(headers[i].name)
+        tx.push_str(": ")
+        tx.push_str(headers[i].value)
+        tx.push_str("\r\n")
+    }
+    if close {
+        tx.push_str("Connection: close\r\n")
+    }
+    tx.push_str("Content-Length: ")
+    tx.push_u64(html.len())
+    tx.push_str("\r\n\r\n")
+    if !is_head {
+        tx.push_str(html)
+    }
+}
+
+priv fn write_cors_preflight_wire(mut tx: std.bytes.Bytes, close: bool) {
+    tx.push_str("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: *\r\nAccess-Control-Allow-Headers: *\r\n")
+    if close {
+        tx.push_str("Connection: close\r\n")
+    }
+    tx.push_str("Content-Length: 0\r\n\r\n")
+}
+
+priv fn write_simple_error_wire(mut tx: std.bytes.Bytes, status: u16, msg: str) {
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(status.to_u64())
+    tx.push_byte(32u8)
+    tx.push_str(http.reason(status))
+    tx.push_str("\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: ")
+    tx.push_u64(msg.len())
+    tx.push_str("\r\n\r\n")
+    tx.push_str(msg)
+}
+
+priv fn write_metrics_wire(mut tx: std.bytes.Bytes, m: ServerMetrics, worker_count: u64, close: bool) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    body.push_str("# TYPE bloodlet_requests_total counter\nbloodlet_requests_total ")
+    body.push_u64(m.requests_total)
+    body.push_str("\n# TYPE bloodlet_static_hits_total counter\nbloodlet_static_hits_total ")
+    body.push_u64(m.static_hits)
+    body.push_str("\n# TYPE bloodlet_swr_hits_total counter\nbloodlet_swr_hits_total ")
+    body.push_u64(m.swr_hits)
+    body.push_str("\n# TYPE bloodlet_native_hits_total counter\nbloodlet_native_hits_total ")
+    body.push_u64(m.native_hits)
+    body.push_str("\n# TYPE bloodlet_worker_requests_total counter\nbloodlet_worker_requests_total ")
+    body.push_u64(m.worker_requests)
+    body.push_str("\n# TYPE bloodlet_worker_restarts_total counter\nbloodlet_worker_restarts_total ")
+    body.push_u64(m.worker_restarts)
+    body.push_str("\n# TYPE bloodlet_workers gauge\nbloodlet_workers ")
+    body.push_u64(worker_count)
+    body.push_str("\n# TYPE bloodlet_active_clients gauge\nbloodlet_active_clients ")
+    body.push_u64(m.active_clients)
+    body.push_str("\n")
+
+    tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\n")
+    if close {
+        tx.push_str("Connection: close\r\n")
+    }
+    tx.push_str("Content-Length: ")
+    tx.push_u64(body.len())
+    tx.push_str("\r\n\r\n")
+    tx.push_bytes(body.view_of())
+}
+
+pub fn extract_header_value(raw: [u8], start: u64, end: u64, target_name: str) -> Option<str> {
+    let nlen: u64 = target_name.len()
+    let at: u64 = start
+    while at < end {
+        let line_end: u64 = http.line_end_of(raw, at, end)
+        if line_end >= end {
+            break
+        }
+        if line_end > at {
+            let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
+            if colon > at && colon - at == nlen {
+                if (try std.text.from_utf8_slice(raw[at..colon])) is .Ok(name) {
+                    if name.eq_ignore_ascii_case(target_name) {
+                        let vstart: u64 = colon + 1u64
+                        while vstart < line_end && (raw[vstart] == 32u8 || raw[vstart] == 9u8) {
+                            vstart += 1u64
+                        }
+                        let vend: u64 = line_end
+                        while vend > vstart && (raw[vend - 1u64] == 32u8 || raw[vend - 1u64] == 9u8) {
+                            vend -= 1u64
+                        }
+                        if (try std.text.from_utf8_slice(raw[vstart..vend])) is .Ok(val) {
+                            return Option.Some(val)
+                        }
+                    }
+                }
+            }
+        }
+        at = line_end + 2u64
+    }
+    Option.None
+}
+
+pub fn extract_origin_header(raw: [u8], start: u64, end: u64) -> Option<str> {
+    extract_header_value(raw, start, end, "origin")
+}
+
+priv fn accepts_encoding(raw: [u8], start: u64, end: u64, token: str) -> bool {
+    if extract_header_value(raw, start, end, "accept-encoding") is .Some(val) {
+        let parts: Vec<str> = val.split(",")
+        for i in 0u64..parts.len() {
+            let semi_parts: Vec<str> = parts[i].split(";")
+            let name: str = semi_parts[0u64].trim()
+            if name.eq_ignore_ascii_case(token) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn accepts_gzip(raw: [u8], start: u64, end: u64) -> bool {
+    accepts_encoding(raw, start, end, "gzip")
+}
+
+priv fn accepts_brotli(raw: [u8], start: u64, end: u64) -> bool {
+    accepts_encoding(raw, start, end, "br")
+}
+
+priv fn etag_matches(if_none_match: str, etag: str) -> bool {
+    let trimmed: str = if_none_match.trim()
+    if trimmed == "*" {
+        return true
+    }
+    let bare_etag: str = if etag.starts_with("W/") { etag[2u64..etag.len()].clone() } else { etag.clone() }
+    let parts: Vec<str> = trimmed.split(",")
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].trim()
+        let bare_p: str = if p.starts_with("W/") { p[2u64..p.len()].clone() } else { p }
+        if bare_p == bare_etag {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, std.Eq)
+pub enum ByteRange {
+    Valid { start: u64, end: u64 },
+    Unsatisfiable,
+    Ignore,
+}
+
+pub fn parse_byte_range(header: str, size: u64) -> ByteRange {
+    let trimmed: str = header.trim()
+    if !trimmed.starts_with("bytes=") {
+        return ByteRange.Ignore
+    }
+    let spec: str = trimmed[6u64..trimmed.len()].trim()
+    if spec.contains(",") {
+        return ByteRange.Ignore
+    }
+    let parts: Vec<str> = spec.split("-")
+    if parts.len() != 2u64 {
+        return ByteRange.Ignore
+    }
+    let s0: str = parts[0].trim()
+    let s1: str = parts[1].trim()
+    if s0.is_empty() {
+        if s1.is_empty() {
+            return ByteRange.Ignore
+        }
+        let suffix: u64 = std.num.parse_u64(s1) catch {
+            std.Malformed { .. } => return ByteRange.Ignore,
+            std.Overflow { .. } => return ByteRange.Ignore,
+        }
+        if suffix == 0u64 || size == 0u64 {
+            return ByteRange.Unsatisfiable
+        }
+        let start: u64 = if suffix >= size { 0u64 } else { size - suffix }
+        return ByteRange.Valid { start, end: size - 1u64 }
+    }
+    let start: u64 = std.num.parse_u64(s0) catch {
+        std.Malformed { .. } => return ByteRange.Ignore,
+        std.Overflow { .. } => return ByteRange.Ignore,
+    }
+    if start >= size {
+        return ByteRange.Unsatisfiable
+    }
+    let end: u64 = if s1.is_empty() {
+        size - 1u64
+    } else {
+        let parsed_end: u64 = std.num.parse_u64(s1) catch {
+            std.Malformed { .. } => return ByteRange.Ignore,
+            std.Overflow { .. } => return ByteRange.Ignore,
+        }
+        if parsed_end < start {
+            return ByteRange.Ignore
+        }
+        if parsed_end >= size { size - 1u64 } else { parsed_end }
+    }
+    ByteRange.Valid { start, end }
+}
+
+priv fn close_slot_file(mut slot: ClientSlot) needs { std.sys.Fs } {
+    let prev: Option<std.os.Fd> = std.mem.replace(mut slot.file_fd, Option.None)
+    match move prev {
+        .Some(ff) => std.sys.Fs.close_quiet(move ff),
+        .None => (),
+    }
+    slot.file_offset = 0u64
+    slot.file_remaining = 0u64
+}
+
+priv fn pump_slot_file_chunk(mut slot: ClientSlot) needs { std.sys.Fs } {
+    if slot.file_remaining == 0u64 || slot.tx.len() - slot.tx_off >= FILE_STREAM_CHUNK {
+        return
+    }
+    let to_read: u64 = if slot.file_remaining > FILE_STREAM_CHUNK {
+        FILE_STREAM_CHUNK
+    } else {
+        slot.file_remaining
+    }
+    let failed: bool = false
+    if slot.file_fd is .Some(ff) {
+        match (try std.sys.Fs.read_exact_at(ff, slot.file_offset, to_read)) {
+            .Ok(chunk) => {
+                slot.tx.push_bytes(chunk.view_of())
+                slot.file_offset += to_read
+                slot.file_remaining -= to_read
+            },
+            .Err(_) => {
+                failed = true
+            },
+        }
+    }
+    if failed || slot.file_remaining == 0u64 {
+        close_slot_file(mut slot)
+    }
+}
+
+priv fn serve_static_entry(
+    mut slot: ClientSlot,
+    asset: view StaticEntry,
+    raw: [u8],
+    h_start: u64,
+    h_end: u64,
+    is_head: bool,
+    close: bool,
+) needs { std.sys.Fs } {
+    // 1. Conditional ETag check -> 304 Not Modified
+    if extract_header_value(raw, h_start, h_end, "if-none-match") is .Some(inm) {
+        if etag_matches(inm, asset.etag) {
+            slot.tx.push_bytes(asset.wire_304.view_of())
+            return
+        }
+    }
+
+    // 2. Byte Range request -> 206 Partial Content / 416 Range Not Satisfiable
+    if extract_header_value(raw, h_start, h_end, "range") is .Some(range_hdr) {
+        match parse_byte_range(range_hdr, asset.size) {
+            ByteRange.Unsatisfiable => {
+                slot.tx.push_str("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */")
+                slot.tx.push_u64(asset.size)
+                slot.tx.push_str("\r\nContent-Length: 0\r\n\r\n")
+                return
+            },
+            ByteRange.Valid { start, end } => {
+                let slice_len: u64 = end - start + 1u64
+                slot.tx.push_str("HTTP/1.1 206 Partial Content\r\nContent-Type: ")
+                slot.tx.push_str(asset.content_type)
+                slot.tx.push_str("\r\nCache-Control: ")
+                slot.tx.push_str(asset.cache_control)
+                slot.tx.push_str("\r\nETag: ")
+                slot.tx.push_str(asset.etag)
+                slot.tx.push_str("\r\nAccept-Ranges: bytes\r\nContent-Range: bytes ")
+                slot.tx.push_u64(start)
+                slot.tx.push_byte(45u8)
+                slot.tx.push_u64(end)
+                slot.tx.push_byte(47u8)
+                slot.tx.push_u64(asset.size)
+                slot.tx.push_str("\r\n")
+                if close {
+                    slot.tx.push_str("Connection: close\r\n")
+                }
+                slot.tx.push_str("Content-Length: ")
+                slot.tx.push_u64(slice_len)
+                slot.tx.push_str("\r\n\r\n")
+                if !is_head {
+                    match asset.raw_body {
+                        .Some(buf) => {
+                            slot.tx.push_bytes(buf.view_of()[start..(end + 1u64)])
+                        },
+                        .None => {
+                            if (try std.sys.Fs.open(asset.full_path, std.sys.OpenHow.Read)) is .Ok(fd) {
+                                close_slot_file(mut slot)
+                                let old: Option<std.os.Fd> = std.mem.replace(mut slot.file_fd, Option.Some(move fd))
+                                match move old {
+                                    .Some(o) => std.sys.Fs.close_quiet(move o),
+                                    .None => (),
+                                }
+                                slot.file_offset = start
+                                slot.file_remaining = slice_len
+                                pump_slot_file_chunk(mut slot)
+                            }
+                        },
+                    }
+                }
+                return
+            },
+            ByteRange.Ignore => (),
+        }
+    }
+
+    // 3. HEAD request
+    if is_head {
+        slot.tx.push_bytes(asset.wire_head.view_of())
+        return
+    }
+
+    // 4. Pre-encoded Brotli fast path
+    if asset.wire_get_br is .Some(br_wire) {
+        if accepts_brotli(raw, h_start, h_end) {
+            slot.tx.push_bytes(br_wire.view_of())
+            return
+        }
+    }
+
+    // 5. Pre-encoded Gzip fast path
+    if asset.wire_get_gzip is .Some(gz_wire) {
+        if accepts_gzip(raw, h_start, h_end) {
+            slot.tx.push_bytes(gz_wire.view_of())
+            return
+        }
+    }
+
+    // 6. Pre-encoded uncompressed fast path (zero allocation!)
+    if asset.wire_get is .Some(raw_wire) {
+        slot.tx.push_bytes(raw_wire.view_of())
+        return
+    }
+
+    // 7. True chunked disk streaming for large files (> 1 MiB, 64 KiB RAM ceiling!)
+    match (try std.sys.Fs.open(asset.full_path, std.sys.OpenHow.Read)) {
+        .Ok(fd) => {
+            slot.tx.push_bytes(asset.wire_head.view_of())
+            close_slot_file(mut slot)
+            let old: Option<std.os.Fd> = std.mem.replace(mut slot.file_fd, Option.Some(move fd))
+            match move old {
+                .Some(o) => std.sys.Fs.close_quiet(move o),
+                .None => (),
+            }
+            slot.file_offset = 0u64
+            slot.file_remaining = asset.size
+            pump_slot_file_chunk(mut slot)
+        },
+        .Err(_) => {
+            write_simple_error_wire(mut slot.tx, 500u16, "Failed to open static asset")
+        },
+    }
+}
+
+pub fn encode_worker_request(
+    mut wtx: std.bytes.Bytes,
+    kind: u8,
+    req_id: u32,
+    method_code: u8,
+    target: [u8],
+    headers: [u8],
+    body: [u8],
+) {
+    wtx.reserve(18u64 + target.len() + headers.len() + body.len())
+    wtx.push_byte(kind)
+    wtx.push_u32_le(req_id)
+    wtx.push_byte(method_code)
+    wtx.push_u32_le(target.len().to_u32())
+    wtx.push_u32_le(headers.len().to_u32())
+    wtx.push_u32_le(body.len().to_u32())
+    if target.len() > 0u64 {
+        wtx.push_bytes(target)
+    }
+    if headers.len() > 0u64 {
+        wtx.push_bytes(headers)
+    }
+    if body.len() > 0u64 {
+        wtx.push_bytes(body)
+    }
+}
+
+priv fn encode_ws_open(mut wtx: std.bytes.Bytes, req_id: u32, target: [u8], headers: [u8]) {
+    wtx.reserve(13u64 + target.len() + headers.len())
+    wtx.push_byte(B2W_WS_OPEN)
+    wtx.push_u32_le(req_id)
+    wtx.push_u32_le(target.len().to_u32())
+    wtx.push_u32_le(headers.len().to_u32())
+    if target.len() > 0u64 {
+        wtx.push_bytes(target)
+    }
+    if headers.len() > 0u64 {
+        wtx.push_bytes(headers)
+    }
+}
+
+priv fn encode_ws_msg(mut wtx: std.bytes.Bytes, req_id: u32, opcode: u8, payload: [u8]) {
+    wtx.reserve(10u64 + payload.len())
+    wtx.push_byte(B2W_WS_MSG)
+    wtx.push_u32_le(req_id)
+    wtx.push_byte(opcode)
+    wtx.push_u32_le(payload.len().to_u32())
+    if payload.len() > 0u64 {
+        wtx.push_bytes(payload)
+    }
+}
+
+priv fn encode_ws_close(mut wtx: std.bytes.Bytes, req_id: u32, code: u16) {
+    wtx.reserve(7u64)
+    wtx.push_byte(B2W_WS_CLOSE)
+    wtx.push_u32_le(req_id)
+    wtx.push_u16_le(code)
+}
+
+priv fn raw_headers_has(raw: [u8], name: str) -> bool {
+    let end: u64 = raw.len()
+    let nlen: u64 = name.len()
+    let at: u64 = 0u64
+    while at < end {
+        let line_end: u64 = http.line_end_of(raw, at, end)
+        if line_end >= end {
+            break
+        }
+        if line_end > at {
+            let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
+            if colon > at && colon - at == nlen {
+                if (try std.text.from_utf8_slice(raw[at..colon])) is .Ok(found) {
+                    if found.eq_ignore_ascii_case(name) {
+                        return true
+                    }
+                }
+            }
+        }
+        at = line_end + 2u64
+    }
+    false
+}
+
+priv fn raw_headers_get(raw: [u8], name: str) -> Option<str> {
+    extract_header_value(raw, 0u64, raw.len(), name)
+}
+
+priv fn push_rule_and_cors_headers(
+    mut tx: std.bytes.Bytes,
+    existing_raw: [u8],
+    rules: MatchedRules,
+    origin: Option<str>,
+) {
+    for i in 0u64..rules.headers.len() {
+        if !raw_headers_has(existing_raw, rules.headers[i].name) {
+            tx.push_str(rules.headers[i].name)
+            tx.push_str(": ")
+            tx.push_str(rules.headers[i].value)
+            tx.push_str("\r\n")
+        }
+    }
+    if rules.cors {
+        let allow_origin: str = match origin {
+            .Some(o) => if o.is_empty() { "*" } else { o },
+            .None => "*",
+        }
+        if !raw_headers_has(existing_raw, "access-control-allow-origin") {
+            tx.push_str("Access-Control-Allow-Origin: ")
+            tx.push_str(allow_origin)
+            tx.push_str("\r\n")
+        }
+        if !raw_headers_has(existing_raw, "access-control-allow-methods") {
+            tx.push_str("Access-Control-Allow-Methods: *\r\n")
+        }
+        if !raw_headers_has(existing_raw, "access-control-allow-headers") {
+            tx.push_str("Access-Control-Allow-Headers: *\r\n")
+        }
+    }
+}
+
+priv fn write_native_response_wire(
+    mut tx: std.bytes.Bytes,
+    res: NativeResponse,
+    rules: MatchedRules,
+    origin: Option<str>,
+    is_head: bool,
+    close: bool,
+) {
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(res.status.to_u64())
+    tx.push_byte(32u8)
+    tx.push_str(http.reason(res.status))
+    tx.push_str("\r\nContent-Type: ")
+    tx.push_str(res.content_type)
+    tx.push_str("\r\n")
+    for i in 0u64..res.headers.len() {
+        tx.push_str(res.headers[i].name)
+        tx.push_str(": ")
+        tx.push_str(res.headers[i].value)
+        tx.push_str("\r\n")
+    }
+    push_rule_and_cors_headers(mut tx, [], rules, origin)
+    if close {
+        tx.push_str("Connection: close\r\n")
+    }
+    tx.push_str("Content-Length: ")
+    tx.push_u64(res.body.len())
+    tx.push_str("\r\n\r\n")
+    if !is_head && res.body.len() > 0u64 {
+        tx.push_bytes(res.body.view_of())
+    }
+}
+
+priv fn close_client(
+    mut poller: std.sys.Poller,
+    mut slot: ClientSlot,
+    slot_idx: u64,
+    mut free_slots: Vec<u64>,
+    mut workers: Vec<WorkerSlot>,
+    mut metrics: ServerMetrics,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let was_ws: bool = slot.ws_mode
+    let ws_wi: u64 = slot.ws_worker_idx
+    let req_id: u32 = ((slot_idx.to_u32()) << 12u32) | (slot.gen & 0xfffu32)
+
+    close_slot_file(mut slot)
+    let prev: Option<std.os.Fd> = std.mem.replace(mut slot.fd, Option.None)
+    match move prev {
+        .Some(owned) => {
+            match (try std.sys.Poll.deregister_fd(mut poller, owned.borrow())) {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+            std.sys.Net.close_quiet(move owned)
+            if was_ws && ws_wi < workers.len_linear() {
+                encode_ws_close(mut workers[ws_wi].tx, req_id, 1000u16)
+            }
+            if metrics.active_clients > 0u64 {
+                metrics.active_clients -= 1u64
+            }
+            slot.gen = slot.gen.wrapping_add(1u32)
+            slot.rx.clear()
+            slot.rx_off = 0u64
+            slot.tx.clear()
+            slot.tx_off = 0u64
+            slot.interest_writable = false
+            slot.waiting_worker = false
+            slot.pending_worker_idx = 0u64
+            slot.streaming = false
+            slot.ws_mode = false
+            slot.ws_accept = ""
+            slot.close_after_write = false
+            slot.pending_is_head = false
+            slot.pending_accept_gzip = false
+            slot.pending_rules = MatchedRules {}
+            slot.pending_origin = Option.None
+            slot.pending_swr_key = Option.None
+            free_slots.push(slot_idx)
+        },
+        .None => (),
+    }
+}
+
+priv fn flush_client(
+    mut poller: std.sys.Poller,
+    mut slot: ClientSlot,
+    slot_idx: u64,
+    mut free_slots: Vec<u64>,
+    mut workers: Vec<WorkerSlot>,
+    mut metrics: ServerMetrics,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if slot.fd.is_none() {
+        return false
+    }
+    pump_slot_file_chunk(mut slot)
+    let broken: bool = false
+    while slot.tx_off < slot.tx.len() {
+        let progressed: bool = false
+        if slot.fd is .Some(f) {
+            match (try std.sys.Net.send_from(f, slot.tx, slot.tx_off)) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        broken = true
+                    } else {
+                        slot.tx_off += n
+                        progressed = true
+                    }
+                },
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind != std.sys.IoKind.WouldBlock {
+                        broken = true
+                    }
+                },
+            }
+        }
+        if broken || !progressed {
+            break
+        }
+        slot.tx_off = compact_bytes(mut slot.tx, slot.tx_off)
+        pump_slot_file_chunk(mut slot)
+    }
+    if broken {
+        close_client(mut poller, mut slot, slot_idx, mut free_slots, mut workers, mut metrics)
+        return false
+    }
+    slot.tx_off = compact_bytes(mut slot.tx, slot.tx_off)
+    let has_pending_file: bool = slot.file_remaining > 0u64
+    if slot.tx_off >= slot.tx.len() && !has_pending_file && slot.close_after_write && !slot.waiting_worker && !slot.streaming && !slot.ws_mode {
+        close_client(mut poller, mut slot, slot_idx, mut free_slots, mut workers, mut metrics)
+        return false
+    }
+    let want_w: bool = slot.tx_off < slot.tx.len() || has_pending_file
+    if slot.fd is .Some(f) {
+        slot.interest_writable = update_interest(mut poller, f, TOKEN_CLIENT_BASE + slot_idx, want_w, slot.interest_writable)
+    }
+    true
+}
+
+priv fn read_worker_nonblocking(mut w: WorkerSlot) -> bool needs { std.sys.Net } {
+    while true {
+        match (try std.sys.Net.recv_upto(w.fd, mut w.rx, READ_CHUNK)) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    return true
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    return false
+                }
+                return true
+            },
+        }
+    }
+    false
+}
+
+priv fn read_client_nonblocking(mut slot: ClientSlot) -> bool needs { std.sys.Net } {
+    if slot.fd is .Some(f) {
+        while true {
+            match (try std.sys.Net.recv_upto(f, mut slot.rx, READ_CHUNK)) {
+                .Ok(got) => {
+                    if got == 0u64 {
+                        return true
+                    }
+                },
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind == std.sys.IoKind.WouldBlock {
+                        return false
+                    }
+                    return true
+                },
+            }
+        }
+    }
+    false
+}
+
+priv fn flush_worker(
+    mut poller: std.sys.Poller,
+    mut worker: WorkerSlot,
+    worker_idx: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    while worker.tx_off < worker.tx.len() {
+        match (try std.sys.Net.send_from(worker.fd, worker.tx, worker.tx_off)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                worker.tx_off += n
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    break
+                }
+                return false
+            },
+        }
+    }
+    worker.tx_off = compact_bytes(mut worker.tx, worker.tx_off)
+    let want_w: bool = worker.tx_off < worker.tx.len()
+    worker.interest_writable = update_interest(mut poller, worker.fd, TOKEN_WORKER_BASE + worker_idx, want_w, worker.interest_writable)
+    true
+}
+
+priv fn restart_worker_slot(
+    mut poller: std.sys.Poller,
+    uds_listener: std.os.Fd,
+    opts: RuntimeOptions,
+    mut workers: Vec<WorkerSlot>,
+    wi: u64,
+    mut clients: Vec<ClientSlot>,
+    mut free_slots: Vec<u64>,
+    mut metrics: ServerMetrics,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix, std.sys.Fs } {
+    // Deregister dead worker fd
+    match (try std.sys.Poll.deregister_fd(mut poller, workers[wi].fd.borrow())) {
+        .Ok(()) => (),
+        .Err(_) => (),
+    }
+
+    // Fail any in-flight clients assigned to the crashed worker with 502 Bad Gateway
+    for ci in 0u64..clients.len_linear() {
+        if clients[ci].fd.is_some() {
+            if (clients[ci].waiting_worker && clients[ci].pending_worker_idx == wi)
+                || (clients[ci].ws_mode && clients[ci].ws_worker_idx == wi)
+            {
+                clients[ci].waiting_worker = false
+                clients[ci].streaming = false
+                clients[ci].ws_mode = false
+                clients[ci].close_after_write = true
+                write_simple_error_wire(mut clients[ci].tx, 502u16, "Worker restarted")
+                let _ = flush_client(mut poller, mut clients[ci], ci, mut free_slots, mut workers, mut metrics)
+            }
+        }
+    }
+
+    match (try spawn_single_worker(uds_listener, opts.worker_bin, opts.worker_entry, opts.sock_path)) {
+        .Ok(new_handle) => {
+            let WorkerHandle { fd: new_fd, child: new_child } = move new_handle
+            match (try std.sys.Net.set_nonblocking(new_fd, true)) {
+                .Ok(()) => (),
+                .Err(_) => {
+                    std.sys.Net.close_quiet(move new_fd)
+                    new_child.abort()
+                    return false
+                },
+            }
+            match (try std.sys.Poll.register_fd(mut poller, new_fd.borrow(), std.sys.Token { raw: TOKEN_WORKER_BASE + wi }, std.sys.Interest.of(.Readable))) {
+                .Ok(()) => (),
+                .Err(_) => {
+                    std.sys.Net.close_quiet(move new_fd)
+                    new_child.abort()
+                    return false
+                },
+            }
+            let old_fd: std.os.Fd = std.mem.replace(mut workers[wi].fd, move new_fd)
+            std.sys.Net.close_quiet(move old_fd)
+            let old_child: std.sys.IoChild = std.mem.replace(mut workers[wi].child, move new_child)
+            old_child.abort()
+            workers[wi].rx.clear()
+            workers[wi].rx_off = 0u64
+            workers[wi].tx.clear()
+            workers[wi].tx_off = 0u64
+            workers[wi].interest_writable = false
+            metrics.worker_restarts += 1u64
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn try_parse_chunked_body(raw: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let pos: u64 = start
+    while true {
+        let crlf: u64 = std.bytes.find(raw, pos, end, "\r\n")
+        if crlf >= end {
+            return Option.None
+        }
+        let semi: u64 = std.bytes.find_byte(raw, pos, crlf, 59u8)
+        let size_end: u64 = if semi < crlf { semi } else { crlf }
+        let chunk_len: u64 = 0u64
+        let saw_digit: bool = false
+        for i in pos..size_end {
+            let c: u8 = raw[i]
+            let d: u64 = if c >= 48u8 && c <= 57u8 {
+                (c - 48u8).to_u64()
+            } else if c >= 65u8 && c <= 70u8 {
+                (c - 55u8).to_u64()
+            } else if c >= 97u8 && c <= 102u8 {
+                (c - 87u8).to_u64()
+            } else if c == 32u8 || c == 9u8 {
+                continue
+            } else {
+                return Option.None
+            }
+            saw_digit = true
+            chunk_len = (chunk_len << 4u64) | d
+        }
+        if !saw_digit {
+            return Option.None
+        }
+        let data_start: u64 = crlf + 2u64
+        if chunk_len == 0u64 {
+            if data_start + 2u64 > end {
+                return Option.None
+            }
+            if raw[data_start] == 13u8 && raw[data_start + 1u64] == 10u8 {
+                return Option.Some(data_start + 2u64)
+            }
+            let trail_end: u64 = std.bytes.find(raw, data_start, end, "\r\n\r\n")
+            if trail_end >= end {
+                return Option.None
+            }
+            return Option.Some(trail_end + 4u64)
+        }
+        if data_start + chunk_len + 2u64 > end {
+            return Option.None
+        }
+        out.push_bytes(raw[data_start..(data_start + chunk_len)])
+        pos = data_start + chunk_len + 2u64
+    }
+    Option.None
+}
+
+priv fn lookup_static_key(static_files: Map<str, StaticEntry>, path: str) -> Option<str> {
+    if static_files.contains(path) {
+        return Option.Some(path.clone())
+    }
+    if path.ends_with("/") {
+        let idx: str = "${path}index.html"
+        if static_files.contains(idx) {
+            return Option.Some(idx)
+        }
+    } else {
+        let html: str = "${path}.html"
+        if static_files.contains(html) {
+            return Option.Some(html)
+        }
+        let idx2: str = "${path}/index.html"
+        if static_files.contains(idx2) {
+            return Option.Some(idx2)
+        }
+    }
+    Option.None
+}
+
+priv fn build_swr_entry_from_parts(
+    status: u16,
+    hdr_raw: [u8],
+    body_raw: [u8],
+    rules: MatchedRules,
+    origin: Option<str>,
+    swr_secs: u64,
+    swr_stale: bool,
+    now_ns: u64,
+) -> SwrWireEntry {
+    let head_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + hdr_raw.len())
+    head_buf.push_str("HTTP/1.1 ")
+    head_buf.push_u64(status.to_u64())
+    head_buf.push_byte(32u8)
+    head_buf.push_str(http.reason(status))
+    head_buf.push_str("\r\n")
+    if hdr_raw.len() > 0u64 {
+        head_buf.push_bytes(hdr_raw)
+    }
+    push_rule_and_cors_headers(mut head_buf, hdr_raw, rules, origin)
+    head_buf.push_str("Content-Length: ")
+    head_buf.push_u64(body_raw.len())
+    head_buf.push_str("\r\n\r\n")
+
+    let get_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head_buf.len() + body_raw.len())
+    get_buf.push_bytes(head_buf.view_of())
+    if body_raw.len() > 0u64 {
+        get_buf.push_bytes(body_raw)
+    }
+
+    let wire_get_gzip: Option<Vec<u8>> = if body_raw.len() >= MIN_DYN_GZIP_BYTES && !raw_headers_has(hdr_raw, "content-encoding") {
+        let ct: str = raw_headers_get(hdr_raw, "content-type") ?? ""
+        if is_compressible_mime(ct) {
+            let gz: Vec<u8> = std.compress.gzip.compress_level(body_raw, 1u8)
+            if gz.len() < body_raw.len() {
+                let gz_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + hdr_raw.len() + gz.len())
+                gz_buf.push_str("HTTP/1.1 ")
+                gz_buf.push_u64(status.to_u64())
+                gz_buf.push_byte(32u8)
+                gz_buf.push_str(http.reason(status))
+                gz_buf.push_str("\r\n")
+                if hdr_raw.len() > 0u64 {
+                    gz_buf.push_bytes(hdr_raw)
+                }
+                push_rule_and_cors_headers(mut gz_buf, hdr_raw, rules, origin)
+                gz_buf.push_str("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nContent-Length: ")
+                gz_buf.push_u64(gz.len())
+                gz_buf.push_str("\r\n\r\n")
+                gz_buf.push_bytes(gz.view_of())
+                Option.Some(std.bytes.Bytes.into_vec(move gz_buf))
+            } else {
+                Option.None
+            }
+        } else {
+            Option.None
+        }
+    } else {
+        Option.None
+    }
+
+    SwrWireEntry {
+        wire_get: std.bytes.Bytes.into_vec(move get_buf),
+        wire_head: std.bytes.Bytes.into_vec(move head_buf),
+        wire_get_gzip,
+        stale_at_ns: now_ns + swr_secs * 1_000_000_000u64,
+        swr_secs,
+        swr_stale,
+        revalidating: false,
+    }
+}
+
+priv fn process_ws_rx(
+    mut poller: std.sys.Poller,
+    mut slot: ClientSlot,
+    slot_idx: u64,
+    mut free_slots: Vec<u64>,
+    mut workers: Vec<WorkerSlot>,
+    mut metrics: ServerMetrics,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let req_id: u32 = ((slot_idx.to_u32()) << 12u32) | (slot.gen & 0xfffu32)
+    let wi: u64 = slot.ws_worker_idx
+    while slot.ws_mode && slot.fd.is_some() {
+        let rx_len: u64 = slot.rx.len()
+        if slot.rx_off >= rx_len {
+            break
+        }
+        let slice: [u8] = slot.rx.view_of()[slot.rx_off..rx_len]
+        match http.ws_decode_frame(slice, MAX_WS_FRAME_BYTES) {
+            http.WsDecoded.Incomplete => break,
+            http.WsDecoded.TooLarge { .. } | http.WsDecoded.Malformed => {
+                http.ws_encode_frame_into(mut slot.tx, true, http.WS_OPCODE_CLOSE, [], Option.None)
+                slot.close_after_write = true
+                slot.ws_mode = false
+                let _ = flush_client(mut poller, mut slot, slot_idx, mut free_slots, mut workers, mut metrics)
+                break
+            },
+            http.WsDecoded.Frame { frame, consumed } => {
+                slot.rx_off += consumed
+                if frame.opcode == http.WS_OPCODE_PING {
+                    http.ws_encode_frame_into(mut slot.tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), Option.None)
+                    let _ = flush_client(mut poller, mut slot, slot_idx, mut free_slots, mut workers, mut metrics)
+                } else if frame.opcode == http.WS_OPCODE_PONG {
+                    ()
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    let close_code: u16 = if frame.payload.len() >= 2u64 {
+                        ((frame.payload[0u64].to_u16()) << 8u16) | frame.payload[1u64].to_u16()
+                    } else {
+                        1000u16
+                    }
+                    http.ws_encode_frame_into(mut slot.tx, true, http.WS_OPCODE_CLOSE, [], Option.None)
+                    if wi < workers.len_linear() {
+                        encode_ws_close(mut workers[wi].tx, req_id, close_code)
+                    }
+                    slot.ws_mode = false
+                    slot.close_after_write = true
+                    let _ = flush_client(mut poller, mut slot, slot_idx, mut free_slots, mut workers, mut metrics)
+                    break
+                } else {
+                    if wi < workers.len_linear() {
+                        encode_ws_msg(mut workers[wi].tx, req_id, frame.opcode, frame.payload.view_of())
+                    }
+                }
+            },
+        }
+    }
+    slot.rx_off = compact_bytes(mut slot.rx, slot.rx_off)
+}
+
+priv fn copy_slice_to_vec(xs: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(xs.len())
+    b.push_bytes(xs)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn process_client_rx(
+    mut poller: std.sys.Poller,
+    mut slot: ClientSlot,
+    slot_idx: u64,
+    mut free_slots: Vec<u64>,
+    manifest: Manifest,
+    opts: RuntimeOptions,
+    static_files: Map<str, StaticEntry>,
+    mut swr_cache: Map<str, SwrWireEntry>,
+    mut bg_swr: Map<u32, BgSwrFlight>,
+    next_bg_id_in: u32,
+    mut workers: Vec<WorkerSlot>,
+    rr_worker_in: u64,
+    mut metrics: ServerMetrics,
+) -> (u64, u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if slot.ws_mode {
+        process_ws_rx(mut poller, mut slot, slot_idx, mut free_slots, mut workers, mut metrics)
+        return (rr_worker_in, next_bg_id_in)
+    }
+
+    let rr_worker: u64 = rr_worker_in
+    let next_bg_id: u32 = next_bg_id_in
+    let limits: http.ConnLimits = http.ConnLimits {}
+    let num_workers: u64 = workers.len_linear()
+    let has_base_url: bool = manifest.base_url != "/" && manifest.base_url.len() > 1u64
+    let trimmed_base: str = if has_base_url {
+        if manifest.base_url.ends_with("/") {
+            manifest.base_url[0u64..(manifest.base_url.len() - 1u64)].clone()
+        } else {
+            manifest.base_url.clone()
+        }
+    } else {
+        ""
+    }
+    let trimmed_base_slash: str = if has_base_url { "${trimmed_base}/" } else { "" }
+
+    while !slot.waiting_worker && !slot.streaming && !slot.ws_mode && slot.file_remaining == 0u64 && slot.fd.is_some() {
+        let rx_len: u64 = slot.rx.len()
+        let avail: u64 = rx_len - slot.rx_off
+        if avail < 16u64 {
+            break
+        }
+        let raw: [u8] = slot.rx.view_of()
+        let head_rel: u64 = std.bytes.find(raw, slot.rx_off, rx_len, "\r\n\r\n")
+        if head_rel >= rx_len {
+            if avail > MAX_HEAD_BYTES {
+                write_simple_error_wire(mut slot.tx, 431u16, "Request Header Fields Too Large")
+                slot.close_after_write = true
+                let _ = flush_client(mut poller, mut slot, slot_idx, mut free_slots, mut workers, mut metrics)
+            }
+            break
+        }
+        let head_end: u64 = head_rel + 4u64
+        let req_slice: [u8] = raw[slot.rx_off..head_end]
+        let head: http.RequestHead = match (try http.parse_head(req_slice, req_slice.len(), limits)) {
+            .Ok(h) => h,
+            .Err(_) => {
+                write_simple_error_wire(mut slot.tx, 400u16, "Bad Request")
+                slot.close_after_write = true
+                let _ = flush_client(mut poller, mut slot, slot_idx, mut free_slots, mut workers, mut metrics)
+                break
+            },
+        }
+
+        let body_start: u64 = head_end
+        let body_end: u64 = head_end
+        let next_off: u64 = head_end
+        let chunked_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let use_chunked_buf: bool = false
+
+        if head.chunked {
+            match try_parse_chunked_body(raw, body_start, rx_len, mut chunked_buf) {
+                .Some(done_off) => {
+                    next_off = done_off
+                    use_chunked_buf = true
+                },
+                .None => break,
+            }
+        } else if head.content_length > 0u64 {
+            if head.content_length > MAX_BODY_BYTES {
+                write_simple_error_wire(mut slot.tx, 413u16, "Payload Too Large")
+                slot.close_after_write = true
+                let _ = flush_client(mut poller, mut slot, slot_idx, mut free_slots, mut workers, mut metrics)
+                break
+            }
+            if head_end + head.content_length > rx_len {
+                break
+            }
+            body_end = head_end + head.content_length
+            next_off = body_end
+        }
+
+        metrics.requests_total += 1u64
+        let keep_alive: bool = head.keep_alive
+        if !keep_alive {
+            slot.close_after_write = true
+        }
+
+        let t_off: u64 = slot.rx_off + head.target.off.to_u64()
+        let t_len: u64 = head.target.len.to_u64()
+        let p_len: u64 = head.path_len.to_u64()
+        let h_start: u64 = slot.rx_off + head.headers.off.to_u64()
+        let h_end: u64 = h_start + head.headers.len.to_u64()
+
+        // WebSocket upgrade detection (RFC 6455)
+        if head.upgrade && head.method == http.Method.Get {
+            if extract_header_value(raw, h_start, h_end, "sec-websocket-key") is .Some(ws_key) {
+                let accept: str = http.websocket_accept_key(ws_key)
+                if !accept.is_empty() {
+                    let req_id: u32 = ((slot_idx.to_u32()) << 12u32) | (slot.gen & 0xfffu32)
+                    let w_idx: u64 = rr_worker % num_workers
+                    rr_worker = rr_worker.wrapping_add(1u64)
+                    encode_ws_open(mut workers[w_idx].tx, req_id, raw[t_off..(t_off + t_len)], raw[h_start..h_end])
+                    slot.waiting_worker = true
+                    slot.pending_worker_idx = w_idx
+                    slot.ws_worker_idx = w_idx
+                    slot.ws_accept = accept
+                    slot.rx_off = next_off
+                    slot.rx_off = compact_bytes(mut slot.rx, slot.rx_off)
+                    break
+                }
+            }
+        }
+
+        let path_slice: [u8] = raw[t_off..(t_off + p_len)]
+        let is_get: bool = head.method == http.Method.Get
+        let is_head: bool = head.method == http.Method.Head
+        let is_get_or_head: bool = is_get || is_head
+
+        let raw_path_str: str = match (try std.text.from_utf8_slice(path_slice)) {
+            .Ok(s) => s,
+            .Err(_) => "/",
+        }
+
+        if opts.enable_access_log {
+            std.sys.Stdio.eprintln("{\"method\":\"${std.text.show(head.method)}\",\"path\":\"${raw_path_str}\"}")
+        }
+
+        let path_str: str = if has_base_url {
+            if raw_path_str == trimmed_base {
+                write_redirect_wire(mut slot.tx, trimmed_base_slash, 302u16, [], is_head, !keep_alive)
+                slot.rx_off = next_off
+                slot.rx_off = compact_bytes(mut slot.rx, slot.rx_off)
+                continue
+            } else if raw_path_str.starts_with(trimmed_base_slash) {
+                raw_path_str[trimmed_base.len()..raw_path_str.len()].clone()
+            } else {
+                raw_path_str
+            }
+        } else {
+            raw_path_str
+        }
+
+        // Built-in Prometheus metrics endpoint when enabled
+        if opts.enable_metrics && is_get && path_str == "/_bloodlet/metrics" {
+            write_metrics_wire(mut slot.tx, metrics, num_workers, !keep_alive)
+            slot.rx_off = next_off
+            slot.rx_off = compact_bytes(mut slot.rx, slot.rx_off)
+            continue
+        }
+
+        // 1. Native static asset & prerendered HTML fast path
+        if is_get_or_head {
+            if lookup_static_key(static_files, path_str) is .Some(skey) {
+                if static_files.get_view(skey) is .Some(asset) {
+                    metrics.static_hits += 1u64
+                    serve_static_entry(mut slot, asset, raw, h_start, h_end, is_head, !keep_alive)
+                    slot.rx_off = next_off
+                    slot.rx_off = compact_bytes(mut slot.rx, slot.rx_off)
+                    if slot.file_remaining > 0u64 {
+                        break
+                    }
+                    continue
+                }
+            }
+        }
+
+        let query_str: str = if t_len > p_len + 1u64 {
+            match (try std.text.from_utf8_slice(raw[(t_off + p_len + 1u64)..(t_off + t_len)])) {
+                .Ok(q) => q,
+                .Err(_) => "",
+            }
+        } else {
+            ""
+        }
+
+        // 2. Native routeRules matching
+        let matched: MatchedRules = match_route_rules(manifest.rules.view_of(), path_str)
+
+        if matched.redirect_to is .Some(to_str) {
+            let resolved_target: str = interpolate_wildcard_target(WildcardTarget {
+                pattern: matched.redirect_pattern.clone(),
+                template: to_str.clone(),
+                path: path_str.clone(),
+                query: query_str.clone(),
+            })
+            write_redirect_wire(
+                mut slot.tx,
+                resolved_target,
+                matched.redirect_status,
+                matched.headers.view_of(),
+                is_head,
+                !keep_alive,
+            )
+            slot.rx_off = next_off
+            slot.rx_off = compact_bytes(mut slot.rx, slot.rx_off)
+            continue
+        }
+
+        if matched.cors && head.method == http.Method.Options {
+            write_cors_preflight_wire(mut slot.tx, !keep_alive)
+            slot.rx_off = next_off
+            slot.rx_off = compact_bytes(mut slot.rx, slot.rx_off)
+            continue
+        }
+
+        let want_gzip: bool = accepts_gzip(raw, h_start, h_end)
+        let cache_key: str = if query_str.is_empty() { path_str.clone() } else { "${path_str}?${query_str}" }
+
+        // Native SWR / TTL cache lookup (with true stale-while-revalidate background refresh!)
+        if matched.swr_secs > 0u64 && is_get_or_head {
+            let now_ns: u64 = std.sys.Clock.now()
+            let served_swr: bool = false
+            let trigger_bg: bool = false
+
+            if swr_cache.get_view(cache_key) is .Some(entry) {
+                let is_fresh: bool = now_ns < entry.stale_at_ns
+                if is_fresh || entry.swr_stale {
+                    metrics.swr_hits += 1u64
+                    if is_head {
+                        slot.tx.push_bytes(entry.wire_head.view_of())
+                    } else if want_gzip {
+                        if entry.wire_get_gzip is .Some(gz_w) {
+                            slot.tx.push_bytes(gz_w.view_of())
+                        } else {
+                            slot.tx.push_bytes(entry.wire_get.view_of())
+                        }
+                    } else {
+                        slot.tx.push_bytes(entry.wire_get.view_of())
+                    }
+                    served_swr = true
+                    if !is_fresh && !entry.revalidating {
+                        trigger_bg = true
+                    }
+                }
+            }
+
+            if served_swr {
+                if trigger_bg {
+                    if swr_cache.remove(cache_key) is .Some(e2) {
+                        e2.revalidating = true
+                        swr_cache.insert(cache_key.clone(), move e2)
+                    }
+                    let bg_id: u32 = BG_SWR_BIT | (next_bg_id & 0x7fff_ffffu32)
+                    next_bg_id = next_bg_id.wrapping_add(1u32)
+                    let origin: Option<str> = if matched.cors { extract_origin_header(raw, h_start, h_end) } else { Option.None }
+                    let w_idx: u64 = rr_worker % num_workers
+                    rr_worker = rr_worker.wrapping_add(1u64)
+                    encode_worker_request(
+                        mut workers[w_idx].tx,
+                        B2W_HTTP,
+                        bg_id,
+                        0u8,
+                        raw[t_off..(t_off + t_len)],
+                        raw[h_start..h_end],
+                        [],
+                    )
+                    bg_swr.insert(bg_id, BgSwrFlight {
+                        key: cache_key.clone(),
+                        rules: move matched,
+                        origin,
+                        swr_secs: 0u64,
+                        swr_stale: true,
+                    })
+                }
+                slot.rx_off = next_off
+                slot.rx_off = compact_bytes(mut slot.rx, slot.rx_off)
+                continue
+            }
+        }
+
+        let body_slice: [u8] = if use_chunked_buf {
+            chunked_buf.view_of()
+        } else {
+            raw[body_start..body_end]
+        }
+
+        let origin: Option<str> = if matched.cors {
+            extract_origin_header(raw, h_start, h_end)
+        } else {
+            Option.None
+        }
+
+        // 3. Opt-in Native Blood Endpoints (`server/api/*.blood` / `server/routes/*.blood`) — zero JS, zero IPC!
+        if matched.proxy_to.is_none() {
+            if dispatch_generated_native_route(
+                head.method,
+                path_str,
+                query_str,
+                raw[h_start..h_end],
+                body_slice,
+            ) is .Some(nres) {
+                metrics.native_hits += 1u64
+                write_native_response_wire(mut slot.tx, nres, matched, origin, is_head, !keep_alive)
+                slot.rx_off = next_off
+                slot.rx_off = compact_bytes(mut slot.rx, slot.rx_off)
+                continue
+            }
+        }
+
+        // 4. Proxy routeRule OR Dynamic SSR & JS server/ routes -> binary AF_UNIX!
+        metrics.worker_requests += 1u64
+        let req_id: u32 = ((slot_idx.to_u32()) << 12u32) | (slot.gen & 0xfffu32)
+        let w_idx: u64 = rr_worker % num_workers
+        rr_worker = rr_worker.wrapping_add(1u64)
+
+        if matched.proxy_to is .Some(proxy_tmpl) {
+            let proxy_url: str = interpolate_wildcard_target(WildcardTarget {
+                pattern: matched.proxy_pattern.clone(),
+                template: proxy_tmpl.clone(),
+                path: path_str.clone(),
+                query: query_str.clone(),
+            })
+            let proxy_bytes: Vec<u8> = std.bytes.of_str(proxy_url)
+            encode_worker_request(
+                mut workers[w_idx].tx,
+                B2W_PROXY,
+                req_id,
+                method_to_code(head.method),
+                proxy_bytes.view_of(),
+                raw[h_start..h_end],
+                body_slice,
+            )
+        } else {
+            encode_worker_request(
+                mut workers[w_idx].tx,
+                B2W_HTTP,
+                req_id,
+                method_to_code(head.method),
+                raw[t_off..(t_off + t_len)],
+                raw[h_start..h_end],
+                body_slice,
+            )
+        }
+
+        slot.waiting_worker = true
+        slot.pending_worker_idx = w_idx
+        slot.pending_is_head = is_head
+        slot.pending_accept_gzip = want_gzip
+        slot.pending_origin = origin
+        slot.pending_swr_key = if matched.swr_secs > 0u64 && is_get {
+            Option.Some(move cache_key)
+        } else {
+            Option.None
+        }
+        slot.pending_rules = move matched
+
+        slot.rx_off = next_off
+        slot.rx_off = compact_bytes(mut slot.rx, slot.rx_off)
+        break
+    }
+
+    if slot.tx_off < slot.tx.len() || slot.file_remaining > 0u64 {
+        let _ = flush_client(mut poller, mut slot, slot_idx, mut free_slots, mut workers, mut metrics)
+    }
+    (rr_worker, next_bg_id)
+}
+
+priv fn process_worker_rx(
+    mut poller: std.sys.Poller,
+    mut worker: WorkerSlot,
+    mut clients: Vec<ClientSlot>,
+    mut free_slots: Vec<u64>,
+    mut swr_cache: Map<str, SwrWireEntry>,
+    mut bg_swr: Map<u32, BgSwrFlight>,
+    mut workers_for_close: Vec<WorkerSlot>,
+    mut metrics: ServerMetrics,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    while true {
+        let rx_len: u64 = worker.rx.len()
+        let avail: u64 = rx_len - worker.rx_off
+        if avail < 5u64 {
+            break
+        }
+        let raw: [u8] = worker.rx.view_of()
+        let ftype: u8 = raw[worker.rx_off]
+        let req_id: u32 = read_u32_le(raw, worker.rx_off + 1u64)
+
+        if ftype == W2B_FULL {
+            if avail < 15u64 {
+                break
+            }
+            let status: u16 = read_u16_le(raw, worker.rx_off + 5u64)
+            let hdr_len: u64 = read_u32_le(raw, worker.rx_off + 7u64).to_u64()
+            let body_len: u64 = read_u32_le(raw, worker.rx_off + 11u64).to_u64()
+            let frame_len: u64 = 15u64 + hdr_len + body_len
+            if avail < frame_len {
+                break
+            }
+            let h_start: u64 = worker.rx_off + 15u64
+            let h_end: u64 = h_start + hdr_len
+            let b_start: u64 = h_end
+            let b_end: u64 = b_start + body_len
+
+            if (req_id & BG_SWR_BIT) != 0u32 {
+                if bg_swr.remove(req_id) is .Some(bg) {
+                    if status == 200u16 {
+                        let secs: u64 = if bg.rules.swr_secs > 0u64 { bg.rules.swr_secs } else { 60u64 }
+                        let entry: SwrWireEntry = build_swr_entry_from_parts(
+                            status,
+                            raw[h_start..h_end],
+                            raw[b_start..b_end],
+                            bg.rules,
+                            bg.origin,
+                            secs,
+                            bg.rules.swr_stale,
+                            std.sys.Clock.now(),
+                        )
+                        swr_cache.insert(bg.key, move entry)
+                    } else if swr_cache.remove(bg.key) is .Some(old) {
+                        old.revalidating = false
+                        swr_cache.insert(bg.key, move old)
+                    }
+                }
+                worker.rx_off += frame_len
+                continue
+            }
+
+            let slot_idx: u64 = (req_id >> 12u32).to_u64()
+            let gen: u32 = req_id & 0xfffu32
+
+            if slot_idx < clients.len_linear() {
+                if clients[slot_idx].fd.is_some() && (clients[slot_idx].gen & 0xfffu32) == gen {
+                    let rules: MatchedRules = std.mem.replace(mut clients[slot_idx].pending_rules, MatchedRules {})
+                    let swr_secs: u64 = rules.swr_secs
+                    let swr_stale: bool = rules.swr_stale
+                    let origin: Option<str> = std.mem.replace(mut clients[slot_idx].pending_origin, Option.None)
+                    let swr_key: Option<str> = std.mem.replace(mut clients[slot_idx].pending_swr_key, Option.None)
+                    let close_flag: bool = clients[slot_idx].close_after_write
+                    let is_head: bool = clients[slot_idx].pending_is_head
+                    let want_gzip: bool = clients[slot_idx].pending_accept_gzip
+
+                    if swr_key is .Some(key) {
+                        if status == 200u16 && swr_secs > 0u64 && !close_flag {
+                            let entry: SwrWireEntry = build_swr_entry_from_parts(
+                                status,
+                                raw[h_start..h_end],
+                                raw[b_start..b_end],
+                                rules,
+                                origin,
+                                swr_secs,
+                                swr_stale,
+                                std.sys.Clock.now(),
+                            )
+                            if is_head {
+                                clients[slot_idx].tx.push_bytes(entry.wire_head.view_of())
+                            } else if want_gzip {
+                                if entry.wire_get_gzip is .Some(gz_w) {
+                                    clients[slot_idx].tx.push_bytes(gz_w.view_of())
+                                } else {
+                                    clients[slot_idx].tx.push_bytes(entry.wire_get.view_of())
+                                }
+                            } else {
+                                clients[slot_idx].tx.push_bytes(entry.wire_get.view_of())
+                            }
+                            swr_cache.insert(move key, move entry)
+                            clients[slot_idx].waiting_worker = false
+                            clients[slot_idx].pending_is_head = false
+                            clients[slot_idx].pending_accept_gzip = false
+                            let _ = flush_client(mut poller, mut clients[slot_idx], slot_idx, mut free_slots, mut workers_for_close, mut metrics)
+                            worker.rx_off += frame_len
+                            continue
+                        }
+                    }
+
+                    let compressed: Option<Vec<u8>> = if !is_head
+                        && want_gzip
+                        && body_len >= MIN_DYN_GZIP_BYTES
+                        && !raw_headers_has(raw[h_start..h_end], "content-encoding")
+                    {
+                        let ct: str = raw_headers_get(raw[h_start..h_end], "content-type") ?? ""
+                        if is_compressible_mime(ct) {
+                            let gz: Vec<u8> = std.compress.gzip.compress_level(raw[b_start..b_end], 1u8)
+                            if gz.len() < body_len { Option.Some(move gz) } else { Option.None }
+                        } else {
+                            Option.None
+                        }
+                    } else {
+                        Option.None
+                    }
+
+                    clients[slot_idx].tx.push_str("HTTP/1.1 ")
+                    clients[slot_idx].tx.push_u64(status.to_u64())
+                    clients[slot_idx].tx.push_byte(32u8)
+                    clients[slot_idx].tx.push_str(http.reason(status))
+                    clients[slot_idx].tx.push_str("\r\n")
+                    if hdr_len > 0u64 {
+                        clients[slot_idx].tx.push_bytes(raw[h_start..h_end])
+                    }
+                    push_rule_and_cors_headers(mut clients[slot_idx].tx, raw[h_start..h_end], rules, origin)
+                    if close_flag {
+                        clients[slot_idx].tx.push_str("Connection: close\r\n")
+                    }
+
+                    match move compressed {
+                        .Some(gz) => {
+                            clients[slot_idx].tx.push_str("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nContent-Length: ")
+                            clients[slot_idx].tx.push_u64(gz.len())
+                            clients[slot_idx].tx.push_str("\r\n\r\n")
+                            clients[slot_idx].tx.push_bytes(gz.view_of())
+                        },
+                        .None => {
+                            clients[slot_idx].tx.push_str("Content-Length: ")
+                            clients[slot_idx].tx.push_u64(body_len)
+                            clients[slot_idx].tx.push_str("\r\n\r\n")
+                            if !is_head && body_len > 0u64 {
+                                clients[slot_idx].tx.push_bytes(raw[b_start..b_end])
+                            }
+                        },
+                    }
+
+                    clients[slot_idx].waiting_worker = false
+                    clients[slot_idx].pending_is_head = false
+                    clients[slot_idx].pending_accept_gzip = false
+                    let _ = flush_client(mut poller, mut clients[slot_idx], slot_idx, mut free_slots, mut workers_for_close, mut metrics)
+                }
+            }
+            worker.rx_off += frame_len
+        } else if ftype == W2B_STREAM_HEAD {
+            if avail < 11u64 {
+                break
+            }
+            let status: u16 = read_u16_le(raw, worker.rx_off + 5u64)
+            let hdr_len: u64 = read_u32_le(raw, worker.rx_off + 7u64).to_u64()
+            let frame_len: u64 = 11u64 + hdr_len
+            if avail < frame_len {
+                break
+            }
+            let h_start: u64 = worker.rx_off + 11u64
+            let h_end: u64 = h_start + hdr_len
+            let slot_idx: u64 = (req_id >> 12u32).to_u64()
+            let gen: u32 = req_id & 0xfffu32
+
+            if (req_id & BG_SWR_BIT) == 0u32 && slot_idx < clients.len_linear() {
+                if clients[slot_idx].fd.is_some() && (clients[slot_idx].gen & 0xfffu32) == gen {
+                    clients[slot_idx].tx.push_str("HTTP/1.1 ")
+                    clients[slot_idx].tx.push_u64(status.to_u64())
+                    clients[slot_idx].tx.push_byte(32u8)
+                    clients[slot_idx].tx.push_str(http.reason(status))
+                    clients[slot_idx].tx.push_str("\r\n")
+                    if hdr_len > 0u64 {
+                        clients[slot_idx].tx.push_bytes(raw[h_start..h_end])
+                    }
+                    let rules: MatchedRules = std.mem.replace(mut clients[slot_idx].pending_rules, MatchedRules {})
+                    let origin: Option<str> = std.mem.replace(mut clients[slot_idx].pending_origin, Option.None)
+                    let _ = std.mem.replace(mut clients[slot_idx].pending_swr_key, Option.None)
+                    push_rule_and_cors_headers(mut clients[slot_idx].tx, raw[h_start..h_end], rules, origin)
+                    if clients[slot_idx].close_after_write {
+                        clients[slot_idx].tx.push_str("Connection: close\r\n")
+                    }
+                    clients[slot_idx].tx.push_str("Transfer-Encoding: chunked\r\n\r\n")
+                    clients[slot_idx].streaming = true
+                    let _ = flush_client(mut poller, mut clients[slot_idx], slot_idx, mut free_slots, mut workers_for_close, mut metrics)
+                }
+            }
+            worker.rx_off += frame_len
+        } else if ftype == W2B_STREAM_CHUNK {
+            if avail < 9u64 {
+                break
+            }
+            let chunk_len: u64 = read_u32_le(raw, worker.rx_off + 5u64).to_u64()
+            let frame_len: u64 = 9u64 + chunk_len
+            if avail < frame_len {
+                break
+            }
+            let c_start: u64 = worker.rx_off + 9u64
+            let c_end: u64 = c_start + chunk_len
+            let slot_idx: u64 = (req_id >> 12u32).to_u64()
+            let gen: u32 = req_id & 0xfffu32
+
+            if (req_id & BG_SWR_BIT) == 0u32 && slot_idx < clients.len_linear() {
+                if clients[slot_idx].fd.is_some() && (clients[slot_idx].gen & 0xfffu32) == gen && chunk_len > 0u64 {
+                    clients[slot_idx].tx.push_hex(chunk_len, 1u64, std.enc.Case.Lower)
+                    clients[slot_idx].tx.push_str("\r\n")
+                    clients[slot_idx].tx.push_bytes(raw[c_start..c_end])
+                    clients[slot_idx].tx.push_str("\r\n")
+                    let _ = flush_client(mut poller, mut clients[slot_idx], slot_idx, mut free_slots, mut workers_for_close, mut metrics)
+                }
+            }
+            worker.rx_off += frame_len
+        } else if ftype == W2B_STREAM_END {
+            let slot_idx: u64 = (req_id >> 12u32).to_u64()
+            let gen: u32 = req_id & 0xfffu32
+            if (req_id & BG_SWR_BIT) == 0u32 && slot_idx < clients.len_linear() {
+                if clients[slot_idx].fd.is_some() && (clients[slot_idx].gen & 0xfffu32) == gen {
+                    clients[slot_idx].tx.push_str("0\r\n\r\n")
+                    clients[slot_idx].streaming = false
+                    clients[slot_idx].waiting_worker = false
+                    clients[slot_idx].pending_is_head = false
+                    let _ = flush_client(mut poller, mut clients[slot_idx], slot_idx, mut free_slots, mut workers_for_close, mut metrics)
+                }
+            }
+            worker.rx_off += 5u64
+        } else if ftype == W2B_WS_ACCEPT {
+            let slot_idx: u64 = (req_id >> 12u32).to_u64()
+            let gen: u32 = req_id & 0xfffu32
+            if slot_idx < clients.len_linear() {
+                if clients[slot_idx].fd.is_some() && (clients[slot_idx].gen & 0xfffu32) == gen {
+                    clients[slot_idx].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+                    clients[slot_idx].tx.push_str(clients[slot_idx].ws_accept)
+                    clients[slot_idx].tx.push_str("\r\n\r\n")
+                    clients[slot_idx].waiting_worker = false
+                    clients[slot_idx].ws_mode = true
+                    clients[slot_idx].close_after_write = false
+                    let _ = flush_client(mut poller, mut clients[slot_idx], slot_idx, mut free_slots, mut workers_for_close, mut metrics)
+                }
+            }
+            worker.rx_off += 5u64
+        } else if ftype == W2B_WS_MSG {
+            if avail < 10u64 {
+                break
+            }
+            let opcode: u8 = raw[worker.rx_off + 5u64]
+            let payload_len: u64 = read_u32_le(raw, worker.rx_off + 6u64).to_u64()
+            let frame_len: u64 = 10u64 + payload_len
+            if avail < frame_len {
+                break
+            }
+            let p_start: u64 = worker.rx_off + 10u64
+            let p_end: u64 = p_start + payload_len
+            let slot_idx: u64 = (req_id >> 12u32).to_u64()
+            let gen: u32 = req_id & 0xfffu32
+            if slot_idx < clients.len_linear() {
+                if clients[slot_idx].fd.is_some() && clients[slot_idx].ws_mode && (clients[slot_idx].gen & 0xfffu32) == gen {
+                    http.ws_encode_frame_into(mut clients[slot_idx].tx, true, opcode, raw[p_start..p_end], Option.None)
+                    let _ = flush_client(mut poller, mut clients[slot_idx], slot_idx, mut free_slots, mut workers_for_close, mut metrics)
+                }
+            }
+            worker.rx_off += frame_len
+        } else if ftype == W2B_WS_CLOSE {
+            if avail < 7u64 {
+                break
+            }
+            let code: u16 = read_u16_le(raw, worker.rx_off + 5u64)
+            let slot_idx: u64 = (req_id >> 12u32).to_u64()
+            let gen: u32 = req_id & 0xfffu32
+            if slot_idx < clients.len_linear() {
+                if clients[slot_idx].fd.is_some() && (clients[slot_idx].gen & 0xfffu32) == gen {
+                    let payload: [u8; 2] = [(code >> 8u16).to_u8(), (code & 255u16).to_u8()]
+                    http.ws_encode_frame_into(mut clients[slot_idx].tx, true, http.WS_OPCODE_CLOSE, payload, Option.None)
+                    clients[slot_idx].ws_mode = false
+                    clients[slot_idx].close_after_write = true
+                    let _ = flush_client(mut poller, mut clients[slot_idx], slot_idx, mut free_slots, mut workers_for_close, mut metrics)
+                }
+            }
+            worker.rx_off += 7u64
+        } else if ftype == W2B_WS_REJECT {
+            if avail < 7u64 {
+                break
+            }
+            let status: u16 = read_u16_le(raw, worker.rx_off + 5u64)
+            let slot_idx: u64 = (req_id >> 12u32).to_u64()
+            let gen: u32 = req_id & 0xfffu32
+            if slot_idx < clients.len_linear() {
+                if clients[slot_idx].fd.is_some() && (clients[slot_idx].gen & 0xfffu32) == gen {
+                    write_simple_error_wire(mut clients[slot_idx].tx, status, http.reason(status))
+                    clients[slot_idx].waiting_worker = false
+                    clients[slot_idx].close_after_write = true
+                    let _ = flush_client(mut poller, mut clients[slot_idx], slot_idx, mut free_slots, mut workers_for_close, mut metrics)
+                }
+            }
+            worker.rx_off += 7u64
+        } else {
+            worker.rx.clear()
+            worker.rx_off = 0u64
+            break
+        }
+    }
+    worker.rx_off = compact_bytes(mut worker.rx, worker.rx_off)
+}
+
+pub fn run_uds_reactor(
+    listener: std.os.Fd,
+    uds_listener: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    move worker_handles: Vec<WorkerHandle>,
+    move manifest: Manifest,
+    move static_files: Map<str, StaticEntry>,
+    opts: RuntimeOptions,
+) needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { std.sys.IoError } {
+    let workers: Vec<WorkerSlot> = Vec.new_linear<WorkerSlot>()
+    defer workers.drain_with { move w => worker_slot_drop(move w) }
+
+    worker_handles.drain_with { move wh =>
+        let WorkerHandle { fd, child } = move wh
+        workers.push_linear(WorkerSlot {
+            fd: move fd,
+            child: move child,
+            rx: std.bytes.Bytes.with_capacity(65536u64),
+            rx_off: 0u64,
+            tx: std.bytes.Bytes.with_capacity(65536u64),
+            tx_off: 0u64,
+            interest_writable: false,
+        })
+    }
+
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    let clients: Vec<ClientSlot> = Vec.new_linear<ClientSlot>()
+    defer clients.drain_with { move c => client_slot_drop(move c) }
+
+    let free_slots: Vec<u64> = []
+    let swr_cache: Map<str, SwrWireEntry> = Map.new()
+    let bg_swr: Map<u32, BgSwrFlight> = Map.new()
+    let next_bg_id: u32 = 1u32
+    let metrics: ServerMetrics = ServerMetrics {}
+
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?
+
+    if std.sys.Signals.poll_fd(signals) is .Some(sig_fd) {
+        std.sys.Poll.register_fd(mut poller, sig_fd, std.sys.Token { raw: TOKEN_SIGNAL }, std.sys.Interest.of(.Readable))?
+    }
+
+    let num_workers: u64 = workers.len_linear()
+    for wi in 0u64..num_workers {
+        std.sys.Net.set_nonblocking(workers[wi].fd, true)?
+        std.sys.Poll.register_fd(mut poller, workers[wi].fd.borrow(), std.sys.Token { raw: TOKEN_WORKER_BASE + wi }, std.sys.Interest.of(.Readable))?
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(128u64)
+    let rr_worker: u64 = 0u64
+    let running: bool = true
+    let draining: bool = false
+    let drain_deadline_ns: u64 = 0u64
+    let last_sweep_ns: u64 = std.sys.Clock.now()
+
+    while running {
+        let wait_ns: u64 = if draining { 20_000_000u64 } else { 250_000_000u64 }
+        let n: u64 = match (try std.sys.Poll.wait(mut poller, mut events, Option.Some(wait_ns))) {
+            .Ok(count) => count,
+            .Err(_) => 0u64,
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+
+        if !draining {
+            if (try std.sys.Signals.try_recv(signals)) is .Ok(sig_opt) {
+                if sig_opt.is_some() {
+                    draining = true
+                    drain_deadline_ns = now_ns + DRAIN_TIMEOUT_NS
+                    match (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())) {
+                        .Ok(()) => (),
+                        .Err(_) => (),
+                    }
+                }
+            }
+        }
+
+        for ei in 0u64..n {
+            let ev: std.sys.PollEvent = events[ei]
+            let tok: u64 = ev.token.raw
+
+            if tok == TOKEN_SIGNAL {
+                if !draining {
+                    if (try std.sys.Signals.try_recv(signals)) is .Ok(sig_opt) {
+                        if sig_opt.is_some() {
+                            draining = true
+                            drain_deadline_ns = now_ns + DRAIN_TIMEOUT_NS
+                            match (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())) {
+                                .Ok(()) => (),
+                                .Err(_) => (),
+                            }
+                        }
+                    }
+                }
+            } else if tok == TOKEN_LISTENER && !draining {
+                while true {
+                    match (try std.sys.Net.accept_nonblocking(listener)) {
+                        .Ok(cfd) => {
+                            let idx: u64 = if !free_slots.is_empty() {
+                                free_slots.pop() catch { std.NotFound => clients.len_linear() }
+                            } else if clients.len_linear() < MAX_CLIENTS {
+                                let new_idx: u64 = clients.len_linear()
+                                clients.push_linear(client_slot_new(now_ns))
+                                new_idx
+                            } else {
+                                std.sys.Net.close_quiet(move cfd)
+                                continue
+                            }
+                            match (try std.sys.Poll.register_fd(mut poller, cfd.borrow(), std.sys.Token { raw: TOKEN_CLIENT_BASE + idx }, std.sys.Interest.of(.Readable))) {
+                                .Ok(()) => {
+                                    let old: Option<std.os.Fd> = std.mem.replace(mut clients[idx].fd, Option.Some(move cfd))
+                                    match move old {
+                                        .Some(o) => std.sys.Net.close_quiet(move o),
+                                        .None => (),
+                                    }
+                                    clients[idx].last_activity_ns = now_ns
+                                    clients[idx].interest_writable = false
+                                    metrics.active_clients += 1u64
+                                },
+                                .Err(_) => {
+                                    std.sys.Net.close_quiet(move cfd)
+                                    free_slots.push(idx)
+                                },
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            } else if tok >= TOKEN_WORKER_BASE && tok < TOKEN_WORKER_BASE + num_workers {
+                let wi: u64 = tok - TOKEN_WORKER_BASE
+                let needs_restart: bool = ev.error
+                if !needs_restart && ev.readable {
+                    let worker_eof: bool = read_worker_nonblocking(mut workers[wi])
+                    let dummy_workers: Vec<WorkerSlot> = Vec.new_linear<WorkerSlot>()
+                    process_worker_rx(
+                        mut poller,
+                        mut workers[wi],
+                        mut clients,
+                        mut free_slots,
+                        mut swr_cache,
+                        mut bg_swr,
+                        mut dummy_workers,
+                        mut metrics,
+                    )
+                    dummy_workers.drain_with { move w => worker_slot_drop(move w) }
+                    if worker_eof {
+                        needs_restart = true
+                    }
+                }
+                if !needs_restart && ev.writable {
+                    if !flush_worker(mut poller, mut workers[wi], wi) {
+                        needs_restart = true
+                    }
+                }
+                if needs_restart && !draining {
+                    if !restart_worker_slot(mut poller, uds_listener, opts, mut workers, wi, mut clients, mut free_slots, mut metrics) {
+                        running = false
+                        break
+                    }
+                }
+            } else if tok >= TOKEN_CLIENT_BASE {
+                let ci: u64 = tok - TOKEN_CLIENT_BASE
+                if ci >= clients.len_linear() || clients[ci].fd.is_none() {
+                    continue
+                }
+                if ev.error {
+                    close_client(mut poller, mut clients[ci], ci, mut free_slots, mut workers, mut metrics)
+                    continue
+                }
+                clients[ci].last_activity_ns = now_ns
+                if ev.writable {
+                    if !flush_client(mut poller, mut clients[ci], ci, mut free_slots, mut workers, mut metrics) {
+                        continue
+                    }
+                }
+                if ev.readable && clients[ci].fd.is_some() {
+                    let closed_by_peer: bool = read_client_nonblocking(mut clients[ci])
+                    if clients[ci].rx_off < clients[ci].rx.len() {
+                        let (next_rr, next_bg): (u64, u32) = process_client_rx(
+                            mut poller,
+                            mut clients[ci],
+                            ci,
+                            mut free_slots,
+                            manifest,
+                            opts,
+                            static_files,
+                            mut swr_cache,
+                            mut bg_swr,
+                            next_bg_id,
+                            mut workers,
+                            rr_worker,
+                            mut metrics,
+                        )
+                        rr_worker = next_rr
+                        next_bg_id = next_bg
+                    }
+                    if closed_by_peer && clients[ci].fd.is_some() && !clients[ci].waiting_worker && clients[ci].file_remaining == 0u64 && clients[ci].tx_off >= clients[ci].tx.len() {
+                        close_client(mut poller, mut clients[ci], ci, mut free_slots, mut workers, mut metrics)
+                    }
+                } else if ev.hangup && clients[ci].fd.is_some() && !clients[ci].waiting_worker && clients[ci].file_remaining == 0u64 && clients[ci].tx_off >= clients[ci].tx.len() {
+                    close_client(mut poller, mut clients[ci], ci, mut free_slots, mut workers, mut metrics)
+                }
+            }
+        }
+
+        // Flush coalesced frames queued to workers
+        for wi in 0u64..num_workers {
+            if workers[wi].tx_off < workers[wi].tx.len() {
+                if !flush_worker(mut poller, mut workers[wi], wi) && !draining {
+                    if !restart_worker_slot(mut poller, uds_listener, opts, mut workers, wi, mut clients, mut free_slots, mut metrics) {
+                        running = false
+                        break
+                    }
+                }
+            }
+        }
+
+        if draining {
+            let active: u64 = 0u64
+            for ci in 0u64..clients.len_linear() {
+                if clients[ci].fd.is_some() {
+                    let busy: bool = clients[ci].waiting_worker || clients[ci].streaming || clients[ci].file_remaining > 0u64 || clients[ci].tx_off < clients[ci].tx.len()
+                    if !busy || clients[ci].ws_mode {
+                        close_client(mut poller, mut clients[ci], ci, mut free_slots, mut workers, mut metrics)
+                    } else {
+                        clients[ci].close_after_write = true
+                        active += 1u64
+                    }
+                }
+            }
+            if active == 0u64 || now_ns >= drain_deadline_ns {
+                running = false
+            }
+        } else if now_ns - last_sweep_ns >= 5_000_000_000u64 {
+            last_sweep_ns = now_ns
+            for ci in 0u64..clients.len_linear() {
+                if clients[ci].fd.is_some() && !clients[ci].waiting_worker && !clients[ci].streaming && !clients[ci].ws_mode && clients[ci].file_remaining == 0u64 {
+                    if now_ns > clients[ci].last_activity_ns && (now_ns - clients[ci].last_activity_ns) >= IDLE_TIMEOUT_NS {
+                        close_client(mut poller, mut clients[ci], ci, mut free_slots, mut workers, mut metrics)
+                    }
+                }
+            }
+        }
+    }
+}

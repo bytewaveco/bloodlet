@@ -1,0 +1,89 @@
+namespace bloodlet
+
+test "parse_manifest parses routeRules including proxy, swr, isr, and publicFiles" {
+    let raw: str = """
+    {
+      "baseURL": "/",
+      "ssr": true,
+      "publicDir": "/tmp/public",
+      "workerEntry": "/tmp/worker.mjs",
+      "nodeBin": "/usr/bin/node",
+      "publicFiles": ["/hello.txt", "/_nuxt/app.js", "/_nuxt/app.js.br"],
+      "routeRules": {
+        "/old-redirect": { "redirect": { "to": "/items/redirected", "status": 302 } },
+        "/legacy/**": { "redirect": { "to": "/items/**", "status": 301 } },
+        "/proxy/**": { "proxy": "http://127.0.0.1:9999/**" },
+        "/with-headers": { "headers": { "x-gym-rule": "applied", "x-frame-options": "DENY" } },
+        "/api/cors-test": { "cors": true },
+        "/api/cached": { "swr": 60 },
+        "/api/**": { "headers": { "x-api-prefix": "yes" } }
+      }
+    }
+    """
+    let m: Manifest = parse_manifest(raw)?
+    assert m.base_url == "/"
+    assert m.public_files.len() == 2u64
+    assert m.rules.len() == 7u64
+
+    let r_redir: MatchedRules = match_route_rules(m.rules.view_of(), "/old-redirect")
+    assert r_redir.redirect_to == Option.Some("/items/redirected")
+    assert r_redir.redirect_status == 302u16
+
+    let r_wild: MatchedRules = match_route_rules(m.rules.view_of(), "/legacy/foo/bar")
+    assert r_wild.redirect_to == Option.Some("/items/**")
+    assert interpolate_wildcard_target(WildcardTarget { pattern: r_wild.redirect_pattern, template: "/items/**", path: "/legacy/foo/bar", query: "a=1" }) == "/items/foo/bar?a=1"
+
+    let r_proxy: MatchedRules = match_route_rules(m.rules.view_of(), "/proxy/hello")
+    assert r_proxy.proxy_to == Option.Some("http://127.0.0.1:9999/**")
+    assert interpolate_wildcard_target(WildcardTarget { pattern: r_proxy.proxy_pattern, template: "http://127.0.0.1:9999/**", path: "/proxy/hello", query: "x=2" }) == "http://127.0.0.1:9999/hello?x=2"
+
+    let r_swr: MatchedRules = match_route_rules(m.rules.view_of(), "/api/cached")
+    assert r_swr.swr_secs == 60u64
+    assert r_swr.swr_stale
+}
+
+test "preencode_static_entry, native route matching, range parsing, and binary frame encode cleanly" {
+    let body: Vec<u8> = std.bytes.of_str("hello world from bloodlet static server")
+    let fake_br: Vec<u8> = std.bytes.of_str("brdata")
+    let etag: str = compute_etag(body.len(), 1700000000u64)
+    let entry: StaticEntry = preencode_static_entry(
+        "text/plain; charset=utf-8",
+        "public, max-age=0",
+        etag,
+        body.len(),
+        "/tmp/hello.txt",
+        Option.Some(move body),
+        Option.Some(move fake_br),
+    )
+    let wire_head: str = std.text.from_utf8_slice(entry.wire_head.view_of())?
+    let wire_304: str = std.text.from_utf8_slice(entry.wire_304.view_of())?
+    assert wire_head.starts_with("HTTP/1.1 200 OK\r\n")
+    assert wire_head.contains("ETag: W/\"")
+    assert wire_head.contains("Accept-Ranges: bytes")
+    assert wire_304.starts_with("HTTP/1.1 304 Not Modified\r\n")
+    assert entry.wire_get_br.is_some()
+
+    assert parse_byte_range("bytes=0-4", 10u64) is ByteRange.Valid { start: 0u64, end: 4u64 }
+    assert parse_byte_range("bytes=5-", 10u64) is ByteRange.Valid { start: 5u64, end: 9u64 }
+    assert parse_byte_range("bytes=-3", 10u64) is ByteRange.Valid { start: 7u64, end: 9u64 }
+    assert parse_byte_range("bytes=20-30", 10u64) is ByteRange.Unsatisfiable
+
+    let params: Map<str, str> = Map.new()
+    assert match_native_route("/api/native/:id", "/api/native/42", mut params)
+    assert params.lookup("id") == Option.Some("42")
+    let params2: Map<str, str> = Map.new()
+    assert match_native_route("/api/files/**:rest", "/api/files/a/b/c.txt", mut params2)
+    assert params2.lookup("rest") == Option.Some("a/b/c.txt")
+
+    let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    let target: Vec<u8> = std.bytes.of_str("/api/ping")
+    let hdrs: Vec<u8> = std.bytes.of_str("Origin: https://example.com\r\n")
+    let req_body: Vec<u8> = std.bytes.of_str("{\"a\":1}")
+    encode_worker_request(mut frame, 1u8, 42u32, method_to_code(http.Method.Post), target.view_of(), hdrs.view_of(), req_body.view_of())
+    let raw: [u8] = frame.view_of()
+    assert raw[0u64] == 1u8
+    assert read_u32_le(raw, 1u64) == 42u32
+    assert raw[5u64] == 2u8
+    assert read_u32_le(raw, 6u64) == 9u32
+    assert extract_origin_header(hdrs.view_of(), 0u64, hdrs.len()) == Option.Some("https://example.com")
+}

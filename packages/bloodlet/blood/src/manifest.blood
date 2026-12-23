@@ -1,0 +1,594 @@
+namespace bloodlet
+
+priv const MAX_PRELOAD_BYTES: u64 = 1_048_576u64
+priv const MIN_GZIP_BYTES: u64 = 256u64
+
+pub struct HeaderPair {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct RouteRule {
+    pub pattern: str,
+    pub is_wild: bool = false,
+    pub redirect_to: Option<str> = Option.None,
+    pub redirect_status: u16 = 302u16,
+    pub redirect_pattern: str = "",
+    pub proxy_to: Option<str> = Option.None,
+    pub proxy_pattern: str = "",
+    pub headers: Vec<HeaderPair> = [],
+    pub cors: bool = false,
+    pub swr_secs: u64 = 0u64,
+    pub swr_stale: bool = false,
+    pub ssr: Option<bool> = Option.None,
+}
+
+pub struct MatchedRules {
+    pub redirect_to: Option<str> = Option.None,
+    pub redirect_status: u16 = 302u16,
+    pub redirect_pattern: str = "",
+    pub proxy_to: Option<str> = Option.None,
+    pub proxy_pattern: str = "",
+    pub headers: Vec<HeaderPair> = [],
+    pub cors: bool = false,
+    pub swr_secs: u64 = 0u64,
+    pub swr_stale: bool = false,
+}
+
+pub struct StaticEntry {
+    pub etag: str,
+    pub content_type: str,
+    pub cache_control: str,
+    pub size: u64,
+    pub full_path: str,
+    pub compressible: bool,
+    pub raw_body: Option<Vec<u8>>,
+    pub wire_get: Option<Vec<u8>>,
+    pub wire_head: Vec<u8>,
+    pub wire_get_br: Option<Vec<u8>>,
+    pub wire_get_gzip: Option<Vec<u8>>,
+    pub wire_304: Vec<u8>,
+}
+
+pub struct Manifest {
+    pub base_url: str,
+    pub ssr: bool,
+    pub public_dir: str,
+    pub worker_entry: str,
+    pub node_bin: str,
+    pub public_files: Vec<str>,
+    pub rules: Vec<RouteRule>,
+}
+
+pub fn mime_type_for(path: str) -> str {
+    if path.ends_with(".html") || path.ends_with(".htm") {
+        "text/html; charset=utf-8"
+    } else if path.ends_with(".js") || path.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".json") || path.ends_with(".map") {
+        "application/json; charset=utf-8"
+    } else if path.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if path.ends_with(".webp") {
+        "image/webp"
+    } else if path.ends_with(".ico") {
+        "image/x-icon"
+    } else if path.ends_with(".woff2") {
+        "font/woff2"
+    } else if path.ends_with(".woff") {
+        "font/woff"
+    } else if path.ends_with(".wasm") {
+        "application/wasm"
+    } else if path.ends_with(".xml") {
+        "application/xml; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+pub fn is_compressible_mime(ct: str) -> bool {
+    ct.starts_with("text/")
+        || ct.starts_with("application/javascript")
+        || ct.starts_with("application/json")
+        || ct.starts_with("application/xml")
+        || ct.starts_with("application/wasm")
+        || ct.starts_with("image/svg+xml")
+        || ct.contains("+json")
+        || ct.contains("+xml")
+}
+
+pub fn cache_control_for(path: str) -> str {
+    if path.starts_with("/_nuxt/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=0"
+    }
+}
+
+priv fn json_str(obj: std.json.Value, key: str, fallback: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn json_bool(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn parse_rule(pattern: str, val: view std.json.Value) -> RouteRule {
+    let redirect_to: Option<str> = Option.None
+    let redirect_status: u16 = 302u16
+    let proxy_to: Option<str> = Option.None
+    let headers: Vec<HeaderPair> = []
+    let cors: bool = false
+    let swr_secs: u64 = 0u64
+    let swr_stale: bool = false
+    let ssr: Option<bool> = Option.None
+
+    if val.get_view("redirect") is .Some(rv) {
+        match rv.as_str() {
+            .Some(to_str) => {
+                redirect_to = Option.Some(to_str)
+            },
+            .None => {
+                if rv.get_view("to") is .Some(tv) {
+                    if tv.as_str() is .Some(to_str) {
+                        redirect_to = Option.Some(to_str)
+                    }
+                }
+                if rv.get_view("status") is .Some(sv) {
+                    if sv.as_u64() is .Some(st) {
+                        redirect_status = st.to_u16()
+                    }
+                } else if rv.get_view("statusCode") is .Some(sv2) {
+                    if sv2.as_u64() is .Some(st2) {
+                        redirect_status = st2.to_u16()
+                    }
+                }
+            },
+        }
+    }
+
+    if val.get_view("proxy") is .Some(pv) {
+        match pv.as_str() {
+            .Some(p_str) => {
+                proxy_to = Option.Some(p_str)
+            },
+            .None => {
+                if pv.get_view("to") is .Some(ptv) {
+                    if ptv.as_str() is .Some(p_str) {
+                        proxy_to = Option.Some(p_str)
+                    }
+                }
+            },
+        }
+    }
+
+    if val.get_view("headers") is .Some(hv) {
+        match hv {
+            std.json.Value.Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    if values[i].as_str() is .Some(hval) {
+                        headers.push(HeaderPair {
+                            name: keys[i].clone(),
+                            value: hval,
+                        })
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    if val.get_view("cors") is .Some(cv) {
+        if cv.as_bool() is .Some(cb) {
+            cors = cb
+        }
+    }
+
+    if val.get_view("swr") is .Some(swrv) {
+        match swrv.as_u64() {
+            .Some(secs) => {
+                swr_secs = secs
+                swr_stale = true
+            },
+            .None => {
+                if swrv.as_bool() is .Some(b) {
+                    if b {
+                        swr_secs = 60u64
+                        swr_stale = true
+                    }
+                }
+            },
+        }
+    }
+
+    if val.get_view("isr") is .Some(isrv) {
+        match isrv.as_u64() {
+            .Some(secs) => {
+                swr_secs = secs
+                swr_stale = true
+            },
+            .None => {
+                if isrv.as_bool() is .Some(b) {
+                    if b {
+                        swr_secs = 60u64
+                        swr_stale = true
+                    }
+                }
+            },
+        }
+    }
+
+    if val.get_view("cache") is .Some(cachev) {
+        if cachev.get_view("maxAge") is .Some(mv) {
+            if mv.as_u64() is .Some(secs) {
+                swr_secs = secs
+            }
+        }
+        if cachev.get_view("swr") is .Some(sv) {
+            if sv.as_bool() is .Some(sb) {
+                swr_stale = sb
+            }
+        }
+    }
+
+    if val.get_view("ssr") is .Some(ssrv) {
+        if ssrv.as_bool() is .Some(sb) {
+            ssr = Option.Some(sb)
+        }
+    }
+
+    RouteRule {
+        pattern: pattern.clone(),
+        is_wild: pattern.contains("*"),
+        redirect_to,
+        redirect_status,
+        redirect_pattern: pattern.clone(),
+        proxy_to,
+        proxy_pattern: pattern.clone(),
+        headers,
+        cors,
+        swr_secs,
+        swr_stale,
+        ssr,
+    }
+}
+
+pub fn parse_manifest(text: str) -> Manifest fails { std.json.Bad } {
+    let root: std.json.Value = std.json.Value.parse(text)?
+    let base_url: str = json_str(root, "baseURL", "/")
+    let ssr: bool = json_bool(root, "ssr", true)
+    let public_dir: str = json_str(root, "publicDir", "")
+    let worker_entry: str = json_str(root, "workerEntry", "")
+    let node_bin: str = json_str(root, "nodeBin", "node")
+
+    let public_files: Vec<str> = []
+    if root.get_view("publicFiles") is .Some(pf) {
+        match pf {
+            std.json.Value.List { items } => {
+                for i in 0u64..items.len() {
+                    if items[i].as_str() is .Some(f) {
+                        if !f.ends_with(".br") {
+                            public_files.push(f)
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let rules: Vec<RouteRule> = []
+    if root.get_view("routeRules") is .Some(rr) {
+        match rr {
+            std.json.Value.Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    rules.push(parse_rule(keys[i].clone(), values[i]))
+                }
+            },
+            _ => (),
+        }
+    }
+
+    Manifest {
+        base_url,
+        ssr,
+        public_dir,
+        worker_entry,
+        node_bin,
+        public_files,
+        rules,
+    }
+}
+
+pub fn compute_etag(size: u64, mtime_ms: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str("W/\"")
+    b.push_hex(size, 1u64, std.enc.Case.Lower)
+    b.push_byte(45u8)
+    b.push_hex(mtime_ms, 1u64, std.enc.Case.Lower)
+    b.push_byte(34u8)
+    b.into_str_lossy()
+}
+
+pub fn preencode_static_entry(
+    content_type: str,
+    cache_control: str,
+    etag: str,
+    size: u64,
+    full_path: str,
+    move maybe_body: Option<Vec<u8>>,
+    move maybe_br: Option<Vec<u8>>,
+) -> StaticEntry {
+    let compressible: bool = is_compressible_mime(content_type)
+
+    let head_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(224u64)
+    head_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+    head_buf.push_str(content_type)
+    head_buf.push_str("\r\nCache-Control: ")
+    head_buf.push_str(cache_control)
+    head_buf.push_str("\r\nETag: ")
+    head_buf.push_str(etag)
+    head_buf.push_str("\r\nAccept-Ranges: bytes\r\n")
+    if compressible {
+        head_buf.push_str("Vary: Accept-Encoding\r\n")
+    }
+    head_buf.push_str("Content-Length: ")
+    head_buf.push_u64(size)
+    head_buf.push_str("\r\n\r\n")
+
+    let wire_304_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+    wire_304_buf.push_str("HTTP/1.1 304 Not Modified\r\nETag: ")
+    wire_304_buf.push_str(etag)
+    wire_304_buf.push_str("\r\nCache-Control: ")
+    wire_304_buf.push_str(cache_control)
+    wire_304_buf.push_str("\r\n\r\n")
+
+    let wire_get: Option<Vec<u8>> = Option.None
+    let wire_get_br: Option<Vec<u8>> = Option.None
+    let wire_get_gzip: Option<Vec<u8>> = Option.None
+    let raw_body: Option<Vec<u8>> = Option.None
+
+    match move maybe_br {
+        .Some(br) => {
+            if br.len() > 0u64 && br.len() < size {
+                let br_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(240u64 + br.len())
+                br_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+                br_buf.push_str(content_type)
+                br_buf.push_str("\r\nCache-Control: ")
+                br_buf.push_str(cache_control)
+                br_buf.push_str("\r\nETag: ")
+                br_buf.push_str(etag)
+                br_buf.push_str("\r\nContent-Encoding: br\r\nVary: Accept-Encoding\r\nContent-Length: ")
+                br_buf.push_u64(br.len())
+                br_buf.push_str("\r\n\r\n")
+                br_buf.push_bytes(br.view_of())
+                wire_get_br = Option.Some(std.bytes.Bytes.into_vec(move br_buf))
+            }
+        },
+        .None => (),
+    }
+
+    match move maybe_body {
+        .Some(body) => {
+            let get_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head_buf.len() + body.len())
+            get_buf.push_bytes(head_buf.view_of())
+            get_buf.push_bytes(body.view_of())
+            wire_get = Option.Some(std.bytes.Bytes.into_vec(move get_buf))
+
+            if compressible && body.len() >= MIN_GZIP_BYTES {
+                let gz: Vec<u8> = std.compress.gzip.compress_level(body.view_of(), 6u8)
+                if gz.len() < body.len() {
+                    let gz_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(240u64 + gz.len())
+                    gz_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+                    gz_buf.push_str(content_type)
+                    gz_buf.push_str("\r\nCache-Control: ")
+                    gz_buf.push_str(cache_control)
+                    gz_buf.push_str("\r\nETag: ")
+                    gz_buf.push_str(etag)
+                    gz_buf.push_str("\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\nContent-Length: ")
+                    gz_buf.push_u64(gz.len())
+                    gz_buf.push_str("\r\n\r\n")
+                    gz_buf.push_bytes(gz.view_of())
+                    wire_get_gzip = Option.Some(std.bytes.Bytes.into_vec(move gz_buf))
+                }
+            }
+            raw_body = Option.Some(move body)
+        },
+        .None => (),
+    }
+
+    StaticEntry {
+        etag: etag.clone(),
+        content_type: content_type.clone(),
+        cache_control: cache_control.clone(),
+        size,
+        full_path: full_path.clone(),
+        compressible,
+        raw_body,
+        wire_get,
+        wire_head: std.bytes.Bytes.into_vec(move head_buf),
+        wire_get_br,
+        wire_get_gzip,
+        wire_304: std.bytes.Bytes.into_vec(move wire_304_buf),
+    }
+}
+
+pub fn load_static_assets(manifest: Manifest) -> Map<str, StaticEntry> needs { std.sys.Fs } {
+    let assets: Map<str, StaticEntry> = Map.new()
+    if manifest.public_dir.is_empty() {
+        return assets
+    }
+    for i in 0u64..manifest.public_files.len() {
+        let rel: str = manifest.public_files[i].clone()
+        let trimmed: str = if rel.starts_with("/") { rel[1u64..rel.len()].clone() } else { rel.clone() }
+        let full_path: str = std.path.join(manifest.public_dir, trimmed)
+        let st_opt: Option<std.sys.Stat> = match (try std.sys.Fs.stat(full_path)) {
+            .Ok(st) => Option.Some(st),
+            .Err(_) => Option.None,
+        }
+        if st_opt is .Some(st) {
+            let mtime_ms: u64 = if st.modified.ns > 0i64 {
+                (st.modified.ns / 1_000_000i64).to_u64()
+            } else {
+                0u64
+            }
+            let etag: str = compute_etag(st.len, mtime_ms)
+            let ct: str = mime_type_for(rel)
+            let cc: str = cache_control_for(rel)
+            let maybe_body: Option<Vec<u8>> = if st.len <= MAX_PRELOAD_BYTES {
+                match (try std.sys.Fs.read(full_path)) {
+                    .Ok(data) => Option.Some(move data),
+                    .Err(_) => Option.None,
+                }
+            } else {
+                Option.None
+            }
+            let maybe_br: Option<Vec<u8>> = if st.len <= MAX_PRELOAD_BYTES {
+                match (try std.sys.Fs.read("${full_path}.br")) {
+                    .Ok(br_data) => Option.Some(move br_data),
+                    .Err(_) => Option.None,
+                }
+            } else {
+                Option.None
+            }
+            let entry: StaticEntry = preencode_static_entry(
+                ct,
+                cc,
+                etag,
+                st.len,
+                full_path,
+                move maybe_body,
+                move maybe_br,
+            )
+            assets.insert(move rel, move entry)
+        }
+    }
+    assets
+}
+
+pub fn pattern_matches(pattern: str, path: str) -> bool {
+    if pattern == path {
+        return true
+    }
+    if pattern == "/**" {
+        return true
+    }
+    if pattern.ends_with("/**") {
+        let prefix: str = pattern[0u64..(pattern.len() - 3u64)].clone()
+        if path == prefix {
+            return true
+        }
+        let with_slash: str = "${prefix}/"
+        return path.starts_with(with_slash)
+    }
+    if pattern.ends_with("/*") {
+        let prefix: str = pattern[0u64..(pattern.len() - 1u64)].clone()
+        if !path.starts_with(prefix) {
+            return false
+        }
+        let rest: str = path[prefix.len()..path.len()].clone()
+        return !rest.contains("/")
+    }
+    false
+}
+
+pub struct WildcardTarget {
+    pub pattern: str,
+    pub template: str,
+    pub path: str,
+    pub query: str,
+}
+
+pub fn interpolate_wildcard_target(spec: WildcardTarget) -> str {
+    let pattern: str = spec.pattern
+    let target_template: str = spec.template
+    let path: str = spec.path
+    let query: str = spec.query
+    let base_target: str = if target_template.ends_with("/**") && pattern.ends_with("/**") {
+        let pat_prefix: str = pattern[0u64..(pattern.len() - 3u64)].clone()
+        let tgt_prefix: str = target_template[0u64..(target_template.len() - 3u64)].clone()
+        let tail: str = if path.len() > pat_prefix.len() {
+            path[pat_prefix.len()..path.len()].clone()
+        } else {
+            ""
+        }
+        "${tgt_prefix}${tail}"
+    } else if target_template.ends_with("/*") && pattern.ends_with("/*") {
+        let pat_prefix: str = pattern[0u64..(pattern.len() - 2u64)].clone()
+        let tgt_prefix: str = target_template[0u64..(target_template.len() - 2u64)].clone()
+        let tail: str = if path.len() > pat_prefix.len() {
+            path[pat_prefix.len()..path.len()].clone()
+        } else {
+            ""
+        }
+        "${tgt_prefix}${tail}"
+    } else {
+        target_template.clone()
+    }
+
+    if query.is_empty() {
+        base_target
+    } else if base_target.contains("?") {
+        "${base_target}&${query}"
+    } else {
+        "${base_target}?${query}"
+    }
+}
+
+pub fn match_route_rules(rules: [RouteRule], path: str) -> MatchedRules {
+    let out: MatchedRules = MatchedRules {}
+    for pass in 0u64..2u64 {
+        for i in 0u64..rules.len() {
+            let is_wild: bool = rules[i].is_wild
+            if (pass == 0u64 && !is_wild) || (pass == 1u64 && is_wild) {
+                continue
+            }
+            if !pattern_matches(rules[i].pattern, path) {
+                continue
+            }
+            if rules[i].redirect_to is .Some(to_str) {
+                out.redirect_to = Option.Some(to_str.clone())
+                out.redirect_status = rules[i].redirect_status
+                out.redirect_pattern = rules[i].redirect_pattern.clone()
+            }
+            if rules[i].proxy_to is .Some(p_str) {
+                out.proxy_to = Option.Some(p_str.clone())
+                out.proxy_pattern = rules[i].proxy_pattern.clone()
+            }
+            for j in 0u64..rules[i].headers.len() {
+                out.headers.push(HeaderPair {
+                    name: rules[i].headers[j].name.clone(),
+                    value: rules[i].headers[j].value.clone(),
+                })
+            }
+            if rules[i].cors {
+                out.cors = true
+            }
+            if rules[i].swr_secs > 0u64 {
+                out.swr_secs = rules[i].swr_secs
+                out.swr_stale = rules[i].swr_stale
+            }
+        }
+    }
+    out
+}

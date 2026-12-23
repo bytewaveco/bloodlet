@@ -1,0 +1,1 @@
+hello from nuxt 5 gym static asset

@@ -1,0 +1,11 @@
+node_modules/
+.nuxt/
+.output/
+.output-*/
+.data/
+results/
+*.sock
+packages/bloodlet/blood/bloodlet
+packages/bloodlet/blood/.blood/
+apps/fixture/public/large-asset.bin
+.DS_Store

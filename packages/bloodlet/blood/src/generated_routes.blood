@@ -1,0 +1,19 @@
+namespace bloodlet
+
+// Default stub replaced during `nuxt build` when `server/api/*.blood` or `server/routes/*.blood` exist.
+pub fn dispatch_generated_native_route(
+    _method: http.Method,
+    path: str,
+    _query: str,
+    _raw_headers: [u8],
+    _body: [u8],
+) -> Option<NativeResponse> {
+    let patterns: Vec<str> = []
+    for pat in patterns {
+        let params: Map<str, str> = Map.new()
+        if match_native_route(pat, path, mut params) {
+            return Option.None
+        }
+    }
+    Option.None
+}

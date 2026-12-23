@@ -1,0 +1,5 @@
+pub fn handle(req: NativeRequest) -> NativeResponse {
+    let id: str = req.param("id") ?? "missing"
+    let res: NativeResponse = NativeResponse.json(200u16, "{\"id\":\"${id}\",\"native\":true}")
+    NativeResponse.with_header(move res, "x-bloodlet-native", "1")
+}

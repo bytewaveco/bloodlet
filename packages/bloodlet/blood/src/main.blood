@@ -1,0 +1,188 @@
+namespace bloodlet
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(()) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+        .None => false,
+    }
+}
+
+priv fn parse_ipv4_bits(host: str) -> u32 {
+    if host == "127.0.0.1" || host == "localhost" || host.is_empty() {
+        return http.LOOPBACK
+    }
+    if host == "0.0.0.0" {
+        return 0u32
+    }
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4u64 {
+        return http.LOOPBACK
+    }
+    let a: u64 = parse_u64_or(parts[0], 127u64)
+    let b: u64 = parse_u64_or(parts[1], 0u64)
+    let c: u64 = parse_u64_or(parts[2], 0u64)
+    let d: u64 = parse_u64_or(parts[3], 1u64)
+    ((a & 255u64) << 24u64 | (b & 255u64) << 16u64 | (c & 255u64) << 8u64 | (d & 255u64)).to_u32()
+}
+
+priv fn resolve_worker_count(raw: str) -> u64 needs { std.tasks.Tasks } {
+    if raw.eq_ignore_ascii_case("auto") {
+        let cores: u64 = std.tasks.Tasks.width()
+        return std.num.clamp(cores, 1u64, 16u64)
+    }
+    std.num.clamp(parse_u64_or(raw, 1u64), 1u64, 16u64)
+}
+
+priv fn run_server() needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Signals,
+    std.tasks.Tasks,
+} fails {
+    std.sys.IoError,
+    std.Malformed,
+    std.json.Bad,
+} {
+    std.sys.Process.ignore_sigpipe()
+
+    let manifest_path: str = match std.sys.Env.var("BLOODLET_MANIFEST") {
+        .Some(p) => p,
+        .None => std.sys.Env.var("BLOOD_MANIFEST") ?? "blood/manifest.json",
+    }
+    let host_str: str = std.sys.Env.var("HOST") ?? "127.0.0.1"
+    let port_str: str = std.sys.Env.var("PORT") ?? "3000"
+    let workers_str: str = match std.sys.Env.var("BLOODLET_WORKERS") {
+        .Some(w) => w,
+        .None => std.sys.Env.var("BLOOD_WORKERS") ?? "1",
+    }
+    let port: u16 = parse_u64_or(port_str, 3000u64).to_u16()
+    let worker_count: u64 = resolve_worker_count(workers_str)
+    let addr_bits: u32 = parse_ipv4_bits(host_str)
+    let reuse_port: bool = env_flag("BLOODLET_REUSEPORT")
+
+    let manifest_text: str = std.sys.Fs.read_text(manifest_path)?
+    let manifest: Manifest = parse_manifest(manifest_text)?
+    let static_files: Map<str, StaticEntry> = load_static_assets(manifest)
+
+    let pid: u32 = std.sys.Process.pid()
+    let sock_path: str = "/tmp/bloodlet-${pid}.sock"
+    remove_file_quiet(sock_path)
+    let uds_listener: std.os.Fd = std.sys.Unix.listen(sock_path, 32i32)?
+    defer {
+        std.sys.Net.close_quiet(move uds_listener)
+        remove_file_quiet(sock_path)
+    }
+
+    let worker_bin: str = match std.sys.Env.var("BLOODLET_WORKER_BIN") {
+        .Some(b) => b,
+        .None => std.sys.Env.var("BLOOD_WORKER_BIN") ?? manifest.node_bin.clone(),
+    }
+
+    let opts: RuntimeOptions = RuntimeOptions {
+        worker_bin: worker_bin.clone(),
+        worker_entry: manifest.worker_entry.clone(),
+        sock_path: sock_path.clone(),
+        enable_metrics: env_flag("BLOODLET_METRICS"),
+        enable_access_log: env_flag("BLOODLET_ACCESS_LOG"),
+        trust_proxy: env_flag("BLOODLET_TRUST_PROXY"),
+    }
+
+    let worker_handles: Vec<WorkerHandle> = Vec.new_linear<WorkerHandle>()
+    for _ in 0u64..worker_count {
+        match (try spawn_single_worker(uds_listener, worker_bin, manifest.worker_entry, sock_path)) {
+            .Ok(wh) => worker_handles.push_linear(move wh),
+            .Err(err) => {
+                worker_handles.drain_with { move h =>
+                    let WorkerHandle { fd, child } = move h
+                    std.sys.Net.close_quiet(move fd)
+                    child.abort()
+                }
+                fail err
+            },
+        }
+    }
+
+    let listen_addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr_bits), port)
+    let listener: std.os.Fd = match (try std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port, backlog: 1024i32 })) {
+        .Ok(fd) => move fd,
+        .Err(err) => {
+            worker_handles.drain_with { move h =>
+                let WorkerHandle { fd, child } = move h
+                std.sys.Net.close_quiet(move fd)
+                child.abort()
+            }
+            fail err
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(err) {
+        worker_handles.drain_with { move h =>
+            let WorkerHandle { fd, child } = move h
+            std.sys.Net.close_quiet(move fd)
+            child.abort()
+        }
+        fail err
+    }
+
+    let signals: std.sys.SignalWatcher = match (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])) {
+        .Ok(sw) => move sw,
+        .Err(err) => {
+            worker_handles.drain_with { move h =>
+                let WorkerHandle { fd, child } = move h
+                std.sys.Net.close_quiet(move fd)
+                child.abort()
+            }
+            fail err
+        },
+    }
+    defer {
+        let _ = try std.sys.Signals.close(move signals)
+    }
+
+    run_uds_reactor(listener, uds_listener, signals, move worker_handles, move manifest, move static_files, opts)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            try {
+                run_server()?
+                0u8
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("bloodlet: I/O error (${path})")
+                    1u8
+                },
+                std.Malformed { at } => {
+                    std.sys.Stdio.eprintln("bloodlet: malformed input at byte ${at}")
+                    1u8
+                },
+                std.json.Bad { at, expected, .. } => {
+                    std.sys.Stdio.eprintln("bloodlet: manifest JSON error at byte ${at} (expected ${expected})")
+                    1u8
+                },
+            }
+        }
+    }
+}

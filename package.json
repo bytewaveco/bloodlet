@@ -1,0 +1,25 @@
+{
+  "name": "bloodlet-workspace",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build:blood": "cd packages/bloodlet/blood && blood build --opt 3 --lto thin -o bloodlet",
+    "test:blood": "cd packages/bloodlet/blood && blood check && blood lint src/main.blood src/manifest.blood src/native_routes.blood src/generated_routes.blood src/server.blood src/server_tests.blood && blood test",
+    "test:extras": "tsx scripts/verify-extras.ts",
+    "gym": "tsx scripts/gym.ts",
+    "gym:nitro": "GYM_BUILDERS=nitro tsx scripts/gym.ts",
+    "gym:vite": "GYM_BUILDERS=vite tsx scripts/gym.ts",
+    "gym:blood": "GYM_BUILDERS=blood tsx scripts/gym.ts",
+    "gym:all": "GYM_BUILDERS=nitro,vite,blood tsx scripts/gym.ts",
+    "bench": "tsx scripts/bench.ts",
+    "bench:nitro": "GYM_BUILDERS=nitro tsx scripts/bench.ts",
+    "bench:all": "GYM_BUILDERS=nitro,vite,blood tsx scripts/bench.ts",
+    "test:conformance": "vitest run tests/conformance.test.ts"
+  },
+  "devDependencies": {
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.0"
+  }
+}
