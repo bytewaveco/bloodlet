@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import { join } from 'node:path'
+import { Worker } from 'node:worker_threads'
 import {
   buildFixture,
   dirSizeBytes,
@@ -18,6 +19,7 @@ interface BenchScenario {
   name: string
   path: string
   headers?: Record<string, string>
+  expectBodySubstr: string
   onlyBuilder?: BuilderId
 }
 
@@ -47,41 +49,34 @@ interface BuilderBenchReport {
 }
 
 const SCENARIOS: BenchScenario[] = [
-  { name: 'Static (/hello.txt)', path: '/hello.txt' },
-  { name: 'JSON API (/api/ping)', path: '/api/ping' },
-  { name: 'Cached API (/api/cached)', path: '/api/cached' },
-  { name: 'Dynamic SSR (/)', path: '/' },
-  { name: 'SSR Isolation (/isolation)', path: '/isolation', headers: { 'x-gym-user': 'bench' } },
-  { name: 'Native .blood (/api/native-ping)', path: '/api/native-ping', onlyBuilder: 'blood' },
+  { name: 'Static (/hello.txt)', path: '/hello.txt', expectBodySubstr: 'hello from nuxt 5 gym' },
+  { name: 'JSON API (/api/ping)', path: '/api/ping', expectBodySubstr: '"ok":true' },
+  { name: 'Cached API (/api/cached)', path: '/api/cached', expectBodySubstr: '"hits":' },
+  { name: 'Dynamic SSR (/)', path: '/', expectBodySubstr: 'Nuxt 5 Gym Home' },
+  { name: 'SSR Isolation (/isolation)', path: '/isolation', headers: { 'x-gym-user': 'bench' }, expectBodySubstr: 'bench' },
+  { name: 'Native .blood (/api/native-ping)', path: '/api/native-ping', expectBodySubstr: 'bloodlet-native', onlyBuilder: 'blood' },
 ]
 
 const CONCURRENCY = Number(process.env.BENCH_CONCURRENCY || 20)
 const DURATION_MS = Number(process.env.BENCH_DURATION_MS || 2500)
 const WARMUP_REQS = Number(process.env.BENCH_WARMUP || 30)
+const CLIENT_THREADS = Math.max(1, Number(process.env.BENCH_CLIENTS || 1))
 
-function httpGet(
-  agent: http.Agent,
+function httpGetVerify(
   port: number,
   path: string,
   headers?: Record<string, string>,
-): Promise<{ status: number; ms: number }> {
-  const start = performance.now()
+): Promise<{ status: number; body: string }> {
   return new Promise((resolveReq, rejectReq) => {
     const req = http.request(
-      {
-        host: '127.0.0.1',
-        port,
-        path,
-        method: 'GET',
-        agent,
-        headers,
-      },
+      { host: '127.0.0.1', port, path, method: 'GET', headers },
       (res) => {
-        res.on('data', () => {})
+        const chunks: Buffer[] = []
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
         res.on('end', () => {
           resolveReq({
             status: res.statusCode ?? 0,
-            ms: performance.now() - start,
+            body: Buffer.concat(chunks).toString('utf8'),
           })
         })
       },
@@ -97,58 +92,129 @@ function percentile(sorted: number[], p: number): number {
   return sorted[idx]
 }
 
-async function runScenario(port: number, scenario: BenchScenario): Promise<ScenarioResult> {
-  const agent = new http.Agent({ keepAlive: true, maxSockets: CONCURRENCY * 2 })
+const LOAD_WORKER_CODE = `
+const { parentPort, workerData } = require('node:worker_threads')
+const http = require('node:http')
 
-  try {
-    // Warmup
-    for (let i = 0; i < WARMUP_REQS; i++) {
-      await httpGet(agent, port, scenario.path, scenario.headers).catch(() => {})
-    }
+const { port, path, headers, concurrency, durationMs } = workerData
+const agent = new http.Agent({ keepAlive: true, maxSockets: concurrency * 2 })
 
-    const latencies: number[] = []
-    let errors = 0
-    let non200 = 0
-    const endAt = performance.now() + DURATION_MS
-    const startAt = performance.now()
-
-    await Promise.all(
-      Array.from({ length: CONCURRENCY }, async () => {
-        while (performance.now() < endAt) {
-          try {
-            const r = await httpGet(agent, port, scenario.path, scenario.headers)
-            latencies.push(r.ms)
-            if (r.status !== 200) non200 += 1
-          } catch {
-            errors += 1
-          }
-        }
-      }),
+function one() {
+  const start = performance.now()
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, path, method: 'GET', agent, headers },
+      (res) => {
+        res.on('data', () => {})
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, ms: performance.now() - start }))
+      },
     )
+    req.on('error', reject)
+    req.end()
+  })
+}
 
-    const elapsedSec = (performance.now() - startAt) / 1000
-    latencies.sort((a, b) => a - b)
+async function run() {
+  const latencies = []
+  let errors = 0
+  let non200 = 0
+  const endAt = performance.now() + durationMs
+  const startAt = performance.now()
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (performance.now() < endAt) {
+        try {
+          const r = await one()
+          latencies.push(r.ms)
+          if (r.status !== 200) non200 += 1
+        } catch {
+          errors += 1
+        }
+      }
+    }),
+  )
+  const elapsedSec = (performance.now() - startAt) / 1000
+  agent.destroy()
+  parentPort.postMessage({ latencies, errors, non200, elapsedSec })
+}
+run()
+`
 
-    return {
-      name: scenario.name,
-      requests: latencies.length,
-      errors,
-      non200,
-      rps: latencies.length / elapsedSec,
-      p50Ms: percentile(latencies, 50),
-      p95Ms: percentile(latencies, 95),
-      p99Ms: percentile(latencies, 99),
+async function runScenario(port: number, scenario: BenchScenario): Promise<ScenarioResult> {
+  // Verify exact status + expected body content before timing
+  const check = await httpGetVerify(port, scenario.path, scenario.headers)
+  if (check.status !== 200 || !check.body.includes(scenario.expectBodySubstr)) {
+    throw new Error(
+      `Benchmark sanity check failed for ${scenario.path}: status=${check.status}, body=${check.body.slice(0, 120)}`,
+    )
+  }
+
+  // Warmup
+  const warmAgent = new http.Agent({ keepAlive: true, maxSockets: 8 })
+  try {
+    for (let i = 0; i < WARMUP_REQS; i++) {
+      await new Promise<void>((resolve) => {
+        const req = http.request(
+          { host: '127.0.0.1', port, path: scenario.path, method: 'GET', agent: warmAgent, headers: scenario.headers },
+          (res) => { res.resume(); res.on('end', resolve) },
+        )
+        req.on('error', () => resolve())
+        req.end()
+      })
     }
   } finally {
-    agent.destroy()
+    warmAgent.destroy()
+  }
+
+  const perThreadConcurrency = Math.max(1, Math.ceil(CONCURRENCY / CLIENT_THREADS))
+  const results = await Promise.all(
+    Array.from({ length: CLIENT_THREADS }, () =>
+      new Promise<{ latencies: number[]; errors: number; non200: number; elapsedSec: number }>((resolve, reject) => {
+        const w = new Worker(LOAD_WORKER_CODE, {
+          eval: true,
+          workerData: {
+            port,
+            path: scenario.path,
+            headers: scenario.headers,
+            concurrency: perThreadConcurrency,
+            durationMs: DURATION_MS,
+          },
+        })
+        w.once('message', resolve)
+        w.once('error', reject)
+      }),
+    ),
+  )
+
+  const latencies: number[] = []
+  let errors = 0
+  let non200 = 0
+  let maxElapsed = 0
+  for (const r of results) {
+    for (let i = 0; i < r.latencies.length; i++) latencies.push(r.latencies[i])
+    errors += r.errors
+    non200 += r.non200
+    if (r.elapsedSec > maxElapsed) maxElapsed = r.elapsedSec
+  }
+  latencies.sort((a, b) => a - b)
+
+  return {
+    name: scenario.name,
+    requests: latencies.length,
+    errors,
+    non200,
+    rps: latencies.length / (maxElapsed || 1),
+    p50Ms: percentile(latencies, 50),
+    p95Ms: percentile(latencies, 95),
+    p99Ms: percentile(latencies, 99),
   }
 }
 
-async function benchBuilder(builder: BuilderId): Promise<BuilderBenchReport> {
+async function benchBuilder(builder: BuilderId, skipBuild: boolean): Promise<BuilderBenchReport> {
   const outDir = outputDirFor(builder)
   let buildMs: number | null = null
 
-  if (process.env.BENCH_SKIP_BUILD !== '1' || !existsSync(outDir)) {
+  if (!skipBuild || !existsSync(outDir)) {
     console.log(`\n━━━ Building [${builder}] ━━━`)
     const m = await buildFixture(builder, true)
     buildMs = m.buildMs
@@ -162,7 +228,9 @@ async function benchBuilder(builder: BuilderId): Promise<BuilderBenchReport> {
     const scenarios: ScenarioResult[] = []
     for (const s of SCENARIOS) {
       if (s.onlyBuilder && s.onlyBuilder !== builder) continue
-      console.log(`  Benchmarking [${builder}] ${s.name} (c=${CONCURRENCY}, ${DURATION_MS}ms)...`)
+      console.log(
+        `  Benchmarking [${builder}] ${s.name} (clients=${CLIENT_THREADS}, c=${CONCURRENCY}, ${DURATION_MS}ms)...`,
+      )
       scenarios.push(await runScenario(server.port, s))
     }
     const rssLoaded: ProcessRssMb | null = await getProcessTreeRssMb(server.pid)
@@ -189,13 +257,13 @@ function pad(s: string, len: number) {
   return s.length >= len ? s : s + ' '.repeat(len - s.length)
 }
 
-function printBenchTable(reports: BuilderBenchReport[]) {
-  console.log('\n╔══════════════════════════════════════════════════════════════════════════════╗')
-  console.log('║                    NUXT 5 SERVER GYM — BENCHMARK REPORT                     ║')
-  console.log('╚══════════════════════════════════════════════════════════════════════════════╝\n')
+function printBenchTable(title: string, reports: BuilderBenchReport[]) {
+  console.log(`\n╔══════════════════════════════════════════════════════════════════════════════╗`)
+  console.log(`║ ${pad(title, 76)} ║`)
+  console.log(`╚══════════════════════════════════════════════════════════════════════════════╝\n`)
 
   const nameW = 34
-  const colW = 22
+  const colW = 24
   const header =
     pad('Metric / Scenario', nameW) +
     reports.map((r) => pad(`${r.builder} (${r.mode})`.slice(0, colW - 1), colW)).join('')
@@ -221,7 +289,7 @@ function printBenchTable(reports: BuilderBenchReport[]) {
       reports
         .map((r) =>
           pad(
-            `${r.rssIdleMb?.toFixed(1) ?? '?'} -> ${r.rssLoadedMb?.toFixed(1) ?? '?'} MB`,
+            `${r.rssIdleMb?.toFixed(1) ?? '?'} -> ${r.rssLoadedMb?.toFixed(1) ?? '?'} MB (${r.processCount}p)`,
             colW,
           ),
         )
@@ -263,13 +331,29 @@ function printBenchTable(reports: BuilderBenchReport[]) {
 
 async function main() {
   const builders = parseBuilders(['nitro', 'vite', 'blood'])
-  const reports: BuilderBenchReport[] = []
+  const skipBuild = process.env.BENCH_SKIP_BUILD === '1'
+  const interleave = process.env.BENCH_INTERLEAVE !== '0' && builders.length >= 2
 
+  const pass1: BuilderBenchReport[] = []
   for (const builder of builders) {
-    reports.push(await benchBuilder(builder))
+    pass1.push(await benchBuilder(builder, skipBuild))
   }
+  printBenchTable(
+    `BENCHMARK PASS 1 (${builders.join(' -> ')}, clients=${CLIENT_THREADS}, c=${CONCURRENCY})`,
+    pass1,
+  )
 
-  printBenchTable(reports)
+  let pass2: BuilderBenchReport[] = []
+  if (interleave) {
+    const reversed = [...builders].reverse()
+    for (const builder of reversed) {
+      pass2.push(await benchBuilder(builder, true))
+    }
+    printBenchTable(
+      `BENCHMARK PASS 2 (${reversed.join(' -> ')}, clients=${CLIENT_THREADS}, c=${CONCURRENCY})`,
+      pass2,
+    )
+  }
 
   const resultsDir = join(ROOT_DIR, 'results')
   await mkdir(resultsDir, { recursive: true })
@@ -279,9 +363,11 @@ async function main() {
     JSON.stringify(
       {
         timestamp: new Date().toISOString(),
+        clientThreads: CLIENT_THREADS,
         concurrency: CONCURRENCY,
         durationMs: DURATION_MS,
-        reports,
+        pass1,
+        pass2,
       },
       null,
       2,

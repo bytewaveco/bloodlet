@@ -1,89 +1,91 @@
 namespace bloodlet
 
-test "parse_manifest parses routeRules including proxy, swr, isr, and publicFiles" {
-    let raw: str = """
-    {
-      "baseURL": "/",
-      "ssr": true,
-      "publicDir": "/tmp/public",
-      "workerEntry": "/tmp/worker.mjs",
-      "nodeBin": "/usr/bin/node",
-      "publicFiles": ["/hello.txt", "/_nuxt/app.js", "/_nuxt/app.js.br"],
-      "routeRules": {
-        "/old-redirect": { "redirect": { "to": "/items/redirected", "status": 302 } },
-        "/legacy/**": { "redirect": { "to": "/items/**", "status": 301 } },
-        "/proxy/**": { "proxy": "http://127.0.0.1:9999/**" },
-        "/with-headers": { "headers": { "x-gym-rule": "applied", "x-frame-options": "DENY" } },
-        "/api/cors-test": { "cors": true },
-        "/api/cached": { "swr": 60 },
-        "/api/**": { "headers": { "x-api-prefix": "yes" } }
-      }
-    }
-    """
-    let m: Manifest = parse_manifest(raw)?
-    assert m.base_url == "/"
+test "manifest parsing, relative resolution, header validation, and preencoding" {
+    let raw: str = "{\"baseURL\":\"/\",\"ssr\":true,\"publicDir\":\"../public\",\"workerEntry\":\"../server/worker.mjs\",\"publicFiles\":[\"/hello.txt\",\"/hello.txt.br\",\"/prerendered/index.html\"],\"routeRules\":{\"/old\":{\"redirect\":\"/new\"},\"/legacy/**\":{\"redirect\":{\"to\":\"/items/**\",\"status\":301}},\"/api/cached\":{\"swr\":60},\"/proxy/**\":{\"proxy\":\"http://127.0.0.1:9999/**\"},\"/hdr\":{\"headers\":{\"x-ok\":\"1\",\"x-bad\":\"a\\r\\nb\",\"content-length\":\"99\"}}}}"
+    let m: Manifest = parse_manifest_at(raw, "/app/.output/blood/manifest.json")?
+    assert m.public_dir == "/app/.output/public"
+    assert m.worker_entry == "/app/.output/server/worker.mjs"
     assert m.public_files.len() == 2u64
-    assert m.rules.len() == 7u64
 
-    let r_redir: MatchedRules = match_route_rules(m.rules.view_of(), "/old-redirect")
-    assert r_redir.redirect_to == Option.Some("/items/redirected")
-    assert r_redir.redirect_status == 302u16
+    let r_old: MatchedRules = match_route_rules(m.rules.view_of(), "/old")
+    assert r_old.redirect_to == Option.Some("/new")
 
-    let r_wild: MatchedRules = match_route_rules(m.rules.view_of(), "/legacy/foo/bar")
-    assert r_wild.redirect_to == Option.Some("/items/**")
-    assert interpolate_wildcard_target(WildcardTarget { pattern: r_wild.redirect_pattern, template: "/items/**", path: "/legacy/foo/bar", query: "a=1" }) == "/items/foo/bar?a=1"
+    let r_hdr: MatchedRules = match_route_rules(m.rules.view_of(), "/hdr")
+    assert r_hdr.headers.len() == 1u64
+    assert r_hdr.headers[0u64].name == "x-ok"
 
-    let r_proxy: MatchedRules = match_route_rules(m.rules.view_of(), "/proxy/hello")
-    assert r_proxy.proxy_to == Option.Some("http://127.0.0.1:9999/**")
-    assert interpolate_wildcard_target(WildcardTarget { pattern: r_proxy.proxy_pattern, template: "http://127.0.0.1:9999/**", path: "/proxy/hello", query: "x=2" }) == "http://127.0.0.1:9999/hello?x=2"
+    let r_leg: MatchedRules = match_route_rules(m.rules.view_of(), "/legacy/42")
+    assert r_leg.redirect_status == 301u16
+    assert interpolate_wildcard_target(WildcardTarget {
+        pattern: r_leg.redirect_pattern,
+        template: r_leg.redirect_to ?? "",
+        path: "/legacy/42",
+        query: "a=1",
+    }) == "/items/42?a=1"
 
-    let r_swr: MatchedRules = match_route_rules(m.rules.view_of(), "/api/cached")
-    assert r_swr.swr_secs == 60u64
-    assert r_swr.swr_stale
-}
-
-test "preencode_static_entry, native route matching, range parsing, and binary frame encode cleanly" {
-    let body: Vec<u8> = std.bytes.of_str("hello world from bloodlet static server")
-    let fake_br: Vec<u8> = std.bytes.of_str("brdata")
-    let etag: str = compute_etag(body.len(), 1700000000u64)
     let entry: StaticEntry = preencode_static_entry(
         "text/plain; charset=utf-8",
         "public, max-age=0",
-        etag,
-        body.len(),
+        "W/\"5-1\"",
+        5u64,
         "/tmp/hello.txt",
-        Option.Some(move body),
-        Option.Some(move fake_br),
+        Option.Some(std.bytes.of_str("hello")),
+        Option.Some(std.bytes.of_str("br")),
     )
-    let wire_head: str = std.text.from_utf8_slice(entry.wire_head.view_of())?
-    let wire_304: str = std.text.from_utf8_slice(entry.wire_304.view_of())?
-    assert wire_head.starts_with("HTTP/1.1 200 OK\r\n")
-    assert wire_head.contains("ETag: W/\"")
-    assert wire_head.contains("Accept-Ranges: bytes")
-    assert wire_304.starts_with("HTTP/1.1 304 Not Modified\r\n")
+    assert entry.wire_get.is_some()
     assert entry.wire_get_br.is_some()
 
-    assert parse_byte_range("bytes=0-4", 10u64) is ByteRange.Valid { start: 0u64, end: 4u64 }
-    assert parse_byte_range("bytes=5-", 10u64) is ByteRange.Valid { start: 5u64, end: 9u64 }
-    assert parse_byte_range("bytes=-3", 10u64) is ByteRange.Valid { start: 7u64, end: 9u64 }
-    assert parse_byte_range("bytes=20-30", 10u64) is ByteRange.Unsatisfiable
+    let assets: Map<str, StaticEntry> = Map.new()
+    assets.insert("/prerendered/index.html", move entry)
+    let aliases: Map<str, str> = build_static_aliases(assets)
+    assert aliases.lookup("/prerendered") == Option.Some("/prerendered/index.html")
+    assert aliases.lookup("/prerendered/") == Option.Some("/prerendered/index.html")
+}
+
+test "security guards, range, encoding q-values, native routes, and wire frames" {
+    assert has_dot_segment("/api/admin/..")
+    assert has_dot_segment("/api/admin/%2e%2e")
+    assert has_dot_segment("/api/admin/%2E%2E/secret")
+    assert has_dot_segment("/a/./b")
+    assert !has_dot_segment("/api/items/v1.2.3")
+    assert !has_dot_segment("/_nuxt/app.abc123.js")
+
+    assert is_safe_header("x-custom", "ok-value")
+    assert !is_safe_header("x-custom", "bad\r\nSet-Cookie: x=1")
+    assert !is_safe_header("content-length", "10")
+    assert !is_safe_header("Transfer-Encoding", "chunked")
+
+    assert accepts_encoding_value("gzip, br", "br")
+    assert accepts_encoding_value("gzip;q=0.5, br;q=1.0", "gzip")
+    assert !accepts_encoding_value("gzip;q=0, br;q=1", "gzip")
+    assert !accepts_encoding_value("br;q=0.000", "br")
+
+    let raw_hdrs: Vec<u8> = std.bytes.of_str("Host: example.com\r\nX-Forwarded-For: 1.2.3.4\r\nX-Custom: ok\r\n")
+    let stripped: Option<Vec<u8>> = strip_untrusted_proxy_headers(raw_hdrs.view_of())
+    assert stripped.is_some()
+    if stripped is .Some(v) {
+        let s: str = std.text.from_utf8(v)?
+        assert s.contains("Host: example.com")
+        assert s.contains("X-Custom: ok")
+        assert !s.contains("X-Forwarded-For")
+    }
+
+    let clean_hdrs: Vec<u8> = std.bytes.of_str("Host: example.com\r\nX-Custom: ok\r\n")
+    assert strip_untrusted_proxy_headers(clean_hdrs.view_of()).is_none()
+
+    assert parse_byte_range("bytes=0-4", 10u64) == ByteRange.Valid { start: 0u64, end: 4u64 }
+    assert parse_byte_range("bytes=20-30", 10u64) == ByteRange.Unsatisfiable
+    assert parse_byte_range("bytes=-3", 10u64) == ByteRange.Valid { start: 7u64, end: 9u64 }
 
     let params: Map<str, str> = Map.new()
-    assert match_native_route("/api/native/:id", "/api/native/42", mut params)
+    assert match_native_route("/api/native-items/:id", "/api/native-items/42", mut params)
     assert params.lookup("id") == Option.Some("42")
-    let params2: Map<str, str> = Map.new()
-    assert match_native_route("/api/files/**:rest", "/api/files/a/b/c.txt", mut params2)
-    assert params2.lookup("rest") == Option.Some("a/b/c.txt")
 
-    let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let target: Vec<u8> = std.bytes.of_str("/api/ping")
-    let hdrs: Vec<u8> = std.bytes.of_str("Origin: https://example.com\r\n")
-    let req_body: Vec<u8> = std.bytes.of_str("{\"a\":1}")
-    encode_worker_request(mut frame, 1u8, 42u32, method_to_code(http.Method.Post), target.view_of(), hdrs.view_of(), req_body.view_of())
-    let raw: [u8] = frame.view_of()
-    assert raw[0u64] == 1u8
-    assert read_u32_le(raw, 1u64) == 42u32
-    assert raw[5u64] == 2u8
-    assert read_u32_le(raw, 6u64) == 9u32
-    assert extract_origin_header(hdrs.view_of(), 0u64, hdrs.len()) == Option.Some("https://example.com")
+    encode_worker_request(mut buf, 1u8, 42u32, 0u8, target.view_of(), [], [])
+    let view_b: [u8] = buf.view_of()
+    assert view_b[0u64] == 1u8
+    assert read_u32_le(view_b, 1u64) == 42u32
+    assert read_u32_le(view_b, 6u64) == 9u32
 }

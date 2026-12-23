@@ -4,6 +4,7 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
+    "build:pkg": "pnpm --filter bloodlet build",
     "build:blood": "cd packages/bloodlet/blood && blood build --opt 3 --lto thin -o bloodlet",
     "test:blood": "cd packages/bloodlet/blood && blood check && blood lint src/main.blood src/manifest.blood src/native_routes.blood src/generated_routes.blood src/server.blood src/server_tests.blood && blood test",
     "test:extras": "tsx scripts/verify-extras.ts",

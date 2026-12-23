@@ -1,13 +1,15 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import {
   buildFixture,
   ensureLargeFixtureAsset,
   FIXTURE_DIR,
   getFreePort,
   outputDirFor,
+  ROOT_DIR,
   runCommand,
   startBuiltServer,
 } from './runner.ts'
@@ -270,13 +272,133 @@ async function verifyMultiWorkerPool() {
   }
 }
 
+async function verifyRelocatableOutput() {
+  console.log('6. Verifying relocatable `.output/` bundle (moved to a fresh temp directory)...')
+  const srcOut = outputDirFor('blood')
+  const tmpBase = await mkdtemp(join(tmpdir(), 'bloodlet-reloc-'))
+  const movedOut = join(tmpBase, 'relocated-output')
+  await cp(srcOut, movedOut, { recursive: true })
+
+  const port = await getFreePort()
+  const baseUrl = `http://127.0.0.1:${port}`
+  let logs = ''
+  const child = spawn(process.execPath, [join(movedOut, 'server/start.mjs')], {
+    cwd: tmpBase,
+    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  child.stdout?.on('data', (c) => (logs += String(c)))
+  child.stderr?.on('data', (c) => (logs += String(c)))
+
+  try {
+    const deadline = Date.now() + 10_000
+    let ready = false
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) throw new Error(`Moved bundle exited early (${child.exitCode}):\n${logs}`)
+      try {
+        const r = await fetch(`${baseUrl}/hello.txt`)
+        if (r.status === 200) { ready = true; break }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    if (!ready) throw new Error(`Timed out waiting for moved bundle:\n${logs}`)
+    const ping = await (await fetch(`${baseUrl}/api/ping`)).json()
+    const native = await (await fetch(`${baseUrl}/api/native-ping`)).json()
+    if (!ping.ok || !native.ok) throw new Error(`Moved bundle responses invalid: ${JSON.stringify({ ping, native })}`)
+    console.log('   ✓ Relocated `.output/` booted cleanly from a completely different path.')
+  } finally {
+    child.kill('SIGTERM')
+    await new Promise<void>((r) => {
+      const t = setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL'); r() }, 3000)
+      child.once('exit', () => { clearTimeout(t); r() })
+    })
+    await rm(tmpBase, { recursive: true, force: true })
+  }
+}
+
+async function verifyTrustProxyFlag() {
+  console.log('7. Verifying BLOODLET_TRUST_PROXY=1 preserves X-Forwarded-For (while default strips)...')
+  const server = await startBuiltServer('blood', { BLOODLET_TRUST_PROXY: '1' })
+  try {
+    const res = await (await fetch(`${server.baseUrl}/api/proxy-check`, {
+      headers: { 'x-forwarded-for': '203.0.113.42' },
+    })).json()
+    if (res.xff !== '203.0.113.42') {
+      throw new Error(`Expected X-Forwarded-For preserved with BLOODLET_TRUST_PROXY=1, got ${JSON.stringify(res)}`)
+    }
+    console.log('   ✓ BLOODLET_TRUST_PROXY=1 preserved X-Forwarded-For cleanly.')
+  } finally {
+    await server.stop()
+  }
+}
+
+async function verifyCrashingWorkerFailsFast() {
+  console.log('8. Verifying crashing worker exits non-zero fast (no startup hang)...')
+  const tmpBase = await mkdtemp(join(tmpdir(), 'bloodlet-crash-'))
+  const brokenWorker = join(tmpBase, 'broken-worker.mjs')
+  const brokenManifest = join(tmpBase, 'manifest.json')
+  await writeFile(brokenWorker, "throw new Error('simulated plugin boot failure')\n", 'utf8')
+  await writeFile(
+    brokenManifest,
+    JSON.stringify({
+      baseURL: '/',
+      ssr: true,
+      publicDir: '.',
+      workerEntry: './broken-worker.mjs',
+      nodeBin: process.execPath,
+      publicFiles: [],
+      routeRules: {},
+    }),
+    'utf8',
+  )
+  const bin = resolve(ROOT_DIR, 'packages/bloodlet/blood/bloodlet')
+  const port = await getFreePort()
+  const start = performance.now()
+  const res = await runCommand(bin, [], {
+    env: {
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      BLOODLET_MANIFEST: brokenManifest,
+      BLOODLET_WORKER_STARTUP_MS: '5000',
+    },
+    quiet: true,
+  })
+  const elapsedMs = performance.now() - start
+  await rm(tmpBase, { recursive: true, force: true })
+  if (res.code === 0) {
+    throw new Error('Expected bloodlet to exit non-zero when worker crashes on boot!')
+  }
+  if (elapsedMs > 4000) {
+    throw new Error(`Expected fast exit (<4s), took ${elapsedMs.toFixed(0)}ms`)
+  }
+  console.log(`   ✓ Crashing worker detected and exited non-zero (code ${res.code}) in ${elapsedMs.toFixed(0)}ms.`)
+}
+
+async function verifyCompiledPackageExports() {
+  console.log('9. Verifying compiled dist/*.js package exports load cleanly...')
+  const distIndex = resolve(ROOT_DIR, 'packages/bloodlet/dist/index.js')
+  const distRuntime = resolve(ROOT_DIR, 'packages/bloodlet/dist/runtime.js')
+  if (!existsSync(distIndex) || !existsSync(distRuntime)) {
+    throw new Error('Missing compiled packages/bloodlet/dist/*.js — run `pnpm build:pkg` first!')
+  }
+  const mod = await import(distIndex)
+  if (mod.meta?.engine?.name !== 'bloodlet' || typeof mod.bundle !== 'function') {
+    throw new Error(`Unexpected dist/index.js exports: ${Object.keys(mod).join(', ')}`)
+  }
+  console.log('   ✓ Compiled dist/index.js & dist/runtime.js verified.')
+}
+
 async function main() {
   await verifyUnsupportedPresetGuard()
   await verifyNuxtDevMode()
   await verifyNuxtGenerateAndStandaloneStart()
   await verifyWorkerCrashSupervision()
   await verifyMultiWorkerPool()
-  console.log('\nAll 5 extra Bloodlet / Nuxt 5 parity & resilience checks passed!')
+  await verifyRelocatableOutput()
+  await verifyTrustProxyFlag()
+  await verifyCrashingWorkerFailsFast()
+  await verifyCompiledPackageExports()
+  console.log('\nAll 9 extra Bloodlet / Nuxt 5 parity, security & resilience checks passed!')
 }
 
 main().catch((err) => {

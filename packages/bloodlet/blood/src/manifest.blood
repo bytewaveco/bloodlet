@@ -60,6 +60,60 @@ pub struct Manifest {
     pub rules: Vec<RouteRule>,
 }
 
+pub fn is_safe_header_value(val: str) -> bool {
+    let n: u64 = val.len()
+    for i in 0u64..n {
+        let b: u8 = val.byte(i)
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_safe_header_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+            || b == 33u8
+            || b == 35u8
+            || b == 36u8
+            || b == 37u8
+            || b == 38u8
+            || b == 39u8
+            || b == 42u8
+            || b == 43u8
+            || b == 94u8
+            || b == 96u8
+            || b == 124u8
+            || b == 126u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_reserved_framing_header(name: str) -> bool {
+    name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+}
+
+pub fn is_safe_header(name: str, value: str) -> bool {
+    is_safe_header_name(name) && is_safe_header_value(value) && !is_reserved_framing_header(name)
+}
+
 pub fn mime_type_for(path: str) -> str {
     if path.ends_with(".html") || path.ends_with(".htm") {
         "text/html; charset=utf-8"
@@ -133,6 +187,13 @@ priv fn json_bool(obj: std.json.Value, key: str, fallback: bool) -> bool {
     }
 }
 
+priv fn resolve_manifest_rel(base_dir: str, raw_path: str) -> str {
+    if raw_path.is_empty() || raw_path.starts_with("/") || base_dir.is_empty() {
+        return raw_path.clone()
+    }
+    std.path.normalize(std.path.join(base_dir, raw_path))
+}
+
 priv fn parse_rule(pattern: str, val: view std.json.Value) -> RouteRule {
     let redirect_to: Option<str> = Option.None
     let redirect_status: u16 = 302u16
@@ -146,12 +207,16 @@ priv fn parse_rule(pattern: str, val: view std.json.Value) -> RouteRule {
     if val.get_view("redirect") is .Some(rv) {
         match rv.as_str() {
             .Some(to_str) => {
-                redirect_to = Option.Some(to_str)
+                if is_safe_header_value(to_str) {
+                    redirect_to = Option.Some(to_str)
+                }
             },
             .None => {
                 if rv.get_view("to") is .Some(tv) {
                     if tv.as_str() is .Some(to_str) {
-                        redirect_to = Option.Some(to_str)
+                        if is_safe_header_value(to_str) {
+                            redirect_to = Option.Some(to_str)
+                        }
                     }
                 }
                 if rv.get_view("status") is .Some(sv) {
@@ -170,12 +235,16 @@ priv fn parse_rule(pattern: str, val: view std.json.Value) -> RouteRule {
     if val.get_view("proxy") is .Some(pv) {
         match pv.as_str() {
             .Some(p_str) => {
-                proxy_to = Option.Some(p_str)
+                if is_safe_header_value(p_str) {
+                    proxy_to = Option.Some(p_str)
+                }
             },
             .None => {
                 if pv.get_view("to") is .Some(ptv) {
                     if ptv.as_str() is .Some(p_str) {
-                        proxy_to = Option.Some(p_str)
+                        if is_safe_header_value(p_str) {
+                            proxy_to = Option.Some(p_str)
+                        }
                     }
                 }
             },
@@ -187,10 +256,12 @@ priv fn parse_rule(pattern: str, val: view std.json.Value) -> RouteRule {
             std.json.Value.Object { keys, values } => {
                 for i in 0u64..keys.len() {
                     if values[i].as_str() is .Some(hval) {
-                        headers.push(HeaderPair {
-                            name: keys[i].clone(),
-                            value: hval,
-                        })
+                        if is_safe_header(keys[i], hval) {
+                            headers.push(HeaderPair {
+                                name: keys[i].clone(),
+                                value: hval,
+                            })
+                        }
                     }
                 }
             },
@@ -273,13 +344,21 @@ priv fn parse_rule(pattern: str, val: view std.json.Value) -> RouteRule {
     }
 }
 
-pub fn parse_manifest(text: str) -> Manifest fails { std.json.Bad } {
+pub fn parse_manifest_at(text: str, manifest_path: str) -> Manifest fails { std.json.Bad } {
     let root: std.json.Value = std.json.Value.parse(text)?
     let base_url: str = json_str(root, "baseURL", "/")
     let ssr: bool = json_bool(root, "ssr", true)
-    let public_dir: str = json_str(root, "publicDir", "")
-    let worker_entry: str = json_str(root, "workerEntry", "")
+    let raw_public_dir: str = json_str(root, "publicDir", "")
+    let raw_worker_entry: str = json_str(root, "workerEntry", "")
     let node_bin: str = json_str(root, "nodeBin", "node")
+
+    let manifest_dir: str = if manifest_path.is_empty() {
+        ""
+    } else {
+        std.path.parent(manifest_path) catch { std.NotFound => "." }
+    }
+    let public_dir: str = resolve_manifest_rel(manifest_dir, raw_public_dir)
+    let worker_entry: str = resolve_manifest_rel(manifest_dir, raw_worker_entry)
 
     let public_files: Vec<str> = []
     if root.get_view("publicFiles") is .Some(pf) {
@@ -320,6 +399,10 @@ pub fn parse_manifest(text: str) -> Manifest fails { std.json.Bad } {
     }
 }
 
+pub fn parse_manifest(text: str) -> Manifest fails { std.json.Bad } {
+    parse_manifest_at(text, "")?
+}
+
 pub fn compute_etag(size: u64, mtime_ms: u64) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
     b.push_str("W/\"")
@@ -356,11 +439,14 @@ pub fn preencode_static_entry(
     head_buf.push_u64(size)
     head_buf.push_str("\r\n\r\n")
 
-    let wire_304_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+    let wire_304_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(168u64)
     wire_304_buf.push_str("HTTP/1.1 304 Not Modified\r\nETag: ")
     wire_304_buf.push_str(etag)
     wire_304_buf.push_str("\r\nCache-Control: ")
     wire_304_buf.push_str(cache_control)
+    if compressible {
+        wire_304_buf.push_str("\r\nVary: Accept-Encoding")
+    }
     wire_304_buf.push_str("\r\n\r\n")
 
     let wire_get: Option<Vec<u8>> = Option.None
@@ -484,6 +570,34 @@ pub fn load_static_assets(manifest: Manifest) -> Map<str, StaticEntry> needs { s
         }
     }
     assets
+}
+
+pub fn build_static_aliases(static_files: Map<str, StaticEntry>) -> Map<str, str> {
+    let aliases: Map<str, str> = Map.new()
+    let keys: [str] = static_files.keys_view()
+    for i in 0u64..keys.len() {
+        let k: str = keys[i]
+        if k == "/index.html" {
+            if !static_files.contains("/") {
+                aliases.insert("/", k.clone())
+            }
+        } else if k.ends_with("/index.html") {
+            let dir_no_slash: str = k[0u64..(k.len() - 11u64)].clone()
+            let dir_slash: str = "${dir_no_slash}/"
+            if !static_files.contains(dir_no_slash) {
+                aliases.insert(dir_no_slash, k.clone())
+            }
+            if !static_files.contains(dir_slash) {
+                aliases.insert(dir_slash, k.clone())
+            }
+        } else if k.ends_with(".html") {
+            let bare: str = k[0u64..(k.len() - 5u64)].clone()
+            if !static_files.contains(bare) && !aliases.contains(bare) {
+                aliases.insert(bare, k.clone())
+            }
+        }
+    }
+    aliases
 }
 
 pub fn pattern_matches(pattern: str, path: str) -> bool {

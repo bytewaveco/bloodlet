@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import {
   buildFixture,
   getFreePort,
@@ -35,6 +36,16 @@ interface BuilderReport {
 async function startProxyUpstream(): Promise<{ url: string; close: () => Promise<void> }> {
   const port = await getFreePort()
   const server = http.createServer((req, res) => {
+    if (req.url === '/gzip') {
+      const payload = gzipSync(Buffer.from(JSON.stringify({ gzipped: true, ok: true })))
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-encoding': 'gzip',
+        'content-length': String(payload.length),
+      })
+      res.end(payload)
+      return
+    }
     res.writeHead(200, {
       'content-type': 'application/json; charset=utf-8',
       'x-upstream-hit': 'true',

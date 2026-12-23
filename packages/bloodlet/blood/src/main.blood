@@ -21,7 +21,7 @@ priv fn env_flag(name: str) -> bool needs { std.sys.Env } {
     }
 }
 
-priv fn parse_ipv4_bits(host: str) -> u32 {
+priv fn parse_ipv4_bits_strict(host: str) -> u32 fails { std.Malformed } {
     if host == "127.0.0.1" || host == "localhost" || host.is_empty() {
         return http.LOOPBACK
     }
@@ -30,13 +30,39 @@ priv fn parse_ipv4_bits(host: str) -> u32 {
     }
     let parts: Vec<str> = host.split(".")
     if parts.len() != 4u64 {
-        return http.LOOPBACK
+        fail std.Malformed { at: 0u64 }
     }
-    let a: u64 = parse_u64_or(parts[0], 127u64)
-    let b: u64 = parse_u64_or(parts[1], 0u64)
-    let c: u64 = parse_u64_or(parts[2], 0u64)
-    let d: u64 = parse_u64_or(parts[3], 1u64)
-    ((a & 255u64) << 24u64 | (b & 255u64) << 16u64 | (c & 255u64) << 8u64 | (d & 255u64)).to_u32()
+    let a: u64 = std.num.parse_u64(parts[0]) catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0u64 },
+        std.Overflow { .. } => fail std.Malformed { at: 0u64 },
+    }
+    let b: u64 = std.num.parse_u64(parts[1]) catch {
+        std.Malformed { .. } => fail std.Malformed { at: 1u64 },
+        std.Overflow { .. } => fail std.Malformed { at: 1u64 },
+    }
+    let c: u64 = std.num.parse_u64(parts[2]) catch {
+        std.Malformed { .. } => fail std.Malformed { at: 2u64 },
+        std.Overflow { .. } => fail std.Malformed { at: 2u64 },
+    }
+    let d: u64 = std.num.parse_u64(parts[3]) catch {
+        std.Malformed { .. } => fail std.Malformed { at: 3u64 },
+        std.Overflow { .. } => fail std.Malformed { at: 3u64 },
+    }
+    if a > 255u64 || b > 255u64 || c > 255u64 || d > 255u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    ((a << 24u64) | (b << 16u64) | (c << 8u64) | d).to_u32()
+}
+
+priv fn parse_port_strict(port_str: str) -> u16 fails { std.Malformed } {
+    let p: u64 = std.num.parse_u64(port_str) catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0u64 },
+        std.Overflow { .. } => fail std.Malformed { at: 0u64 },
+    }
+    if p > 65535u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    p.to_u16()
 }
 
 priv fn resolve_worker_count(raw: str) -> u64 needs { std.tasks.Tasks } {
@@ -75,14 +101,18 @@ priv fn run_server() needs {
         .Some(w) => w,
         .None => std.sys.Env.var("BLOOD_WORKERS") ?? "1",
     }
-    let port: u16 = parse_u64_or(port_str, 3000u64).to_u16()
+    let port: u16 = parse_port_strict(port_str)?
     let worker_count: u64 = resolve_worker_count(workers_str)
-    let addr_bits: u32 = parse_ipv4_bits(host_str)
+    let addr_bits: u32 = parse_ipv4_bits_strict(host_str)?
     let reuse_port: bool = env_flag("BLOODLET_REUSEPORT")
+    let drain_ms: u64 = std.num.clamp(parse_u64_or(std.sys.Env.var("BLOODLET_DRAIN_MS") ?? "5000", 5000u64), 100u64, 60_000u64)
+    let req_timeout_ms: u64 = std.num.clamp(parse_u64_or(std.sys.Env.var("BLOODLET_REQUEST_TIMEOUT_MS") ?? "60000", 60_000u64), 1000u64, 600_000u64)
+    let startup_timeout_ms: u64 = std.num.clamp(parse_u64_or(std.sys.Env.var("BLOODLET_WORKER_STARTUP_MS") ?? "15000", 15_000u64), 1000u64, 120_000u64)
 
     let manifest_text: str = std.sys.Fs.read_text(manifest_path)?
-    let manifest: Manifest = parse_manifest(manifest_text)?
+    let manifest: Manifest = parse_manifest_at(manifest_text, manifest_path)?
     let static_files: Map<str, StaticEntry> = load_static_assets(manifest)
+    let static_aliases: Map<str, str> = build_static_aliases(static_files)
 
     let pid: u32 = std.sys.Process.pid()
     let sock_path: str = "/tmp/bloodlet-${pid}.sock"
@@ -92,6 +122,7 @@ priv fn run_server() needs {
         std.sys.Net.close_quiet(move uds_listener)
         remove_file_quiet(sock_path)
     }
+    std.sys.Net.set_nonblocking(uds_listener, true)?
 
     let worker_bin: str = match std.sys.Env.var("BLOODLET_WORKER_BIN") {
         .Some(b) => b,
@@ -102,25 +133,17 @@ priv fn run_server() needs {
         worker_bin: worker_bin.clone(),
         worker_entry: manifest.worker_entry.clone(),
         sock_path: sock_path.clone(),
+        worker_count,
         enable_metrics: env_flag("BLOODLET_METRICS"),
         enable_access_log: env_flag("BLOODLET_ACCESS_LOG"),
         trust_proxy: env_flag("BLOODLET_TRUST_PROXY"),
+        drain_timeout_ns: drain_ms * 1_000_000u64,
+        request_timeout_ns: req_timeout_ms * 1_000_000u64,
+        worker_startup_timeout_ns: startup_timeout_ms * 1_000_000u64,
     }
 
-    let worker_handles: Vec<WorkerHandle> = Vec.new_linear<WorkerHandle>()
-    for _ in 0u64..worker_count {
-        match (try spawn_single_worker(uds_listener, worker_bin, manifest.worker_entry, sock_path)) {
-            .Ok(wh) => worker_handles.push_linear(move wh),
-            .Err(err) => {
-                worker_handles.drain_with { move h =>
-                    let WorkerHandle { fd, child } = move h
-                    std.sys.Net.close_quiet(move fd)
-                    child.abort()
-                }
-                fail err
-            },
-        }
-    }
+    // Boot initial workers asynchronously with bounded deadline + immediate crash detection!
+    let worker_handles: Vec<WorkerHandle> = boot_initial_workers(uds_listener, opts)?
 
     let listen_addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr_bits), port)
     let listener: std.os.Fd = match (try std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port, backlog: 1024i32 })) {
@@ -160,7 +183,16 @@ priv fn run_server() needs {
         let _ = try std.sys.Signals.close(move signals)
     }
 
-    run_uds_reactor(listener, uds_listener, signals, move worker_handles, move manifest, move static_files, opts)?
+    run_uds_reactor(
+        listener,
+        uds_listener,
+        signals,
+        move worker_handles,
+        move manifest,
+        move static_files,
+        move static_aliases,
+        opts,
+    )?
 }
 
 pub fn main() -> u8 {

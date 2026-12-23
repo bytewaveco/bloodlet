@@ -62,6 +62,7 @@ export default defineNuxtConfig({
     '/api/cors-test': { cors: true },
     '/api/cached': { swr: 60 },
     '/api/swr-short': { swr: 1 },
+    '/api/swr-cookie': { swr: 60 },
     '/spa-only': { ssr: false },
     '/prerendered': { prerender: true },
     ...(proxyTarget ? { '/proxy/**': { proxy: `${proxyTarget}/**` } } : {}),

@@ -41,24 +41,26 @@ Client HTTP / WS
 
 ## Benchmarks (Nitro v3 vs. Bloodlet)
 
-Measured on Apple Silicon (`macOS`, Node `v24.22.1`, Blood `0.0.19`, `c=20`, `2500ms` per scenario, `1` worker, interleaved A/B + B/A runs, `0` errors). Memory reports **both** full process-tree RSS (Bloodlet + JS worker) and Bloodlet self RSS.
+Measured on Apple Silicon (`macOS`, Node `v24.22.1`, Blood `0.0.19`, `3` client worker threads, `c=60`, `2500ms` per scenario, body-verified, truly interleaved A/B + B/A passes via `BENCH_CLIENTS=3 BENCH_CONCURRENCY=60 GYM_BUILDERS=nitro,blood pnpm bench`, `0` errors). Memory reports **both** full process-tree RSS (`2` processes for Bloodlet — native binary + 1 JS worker — vs `1` process for Nitro) and Bloodlet self RSS.
 
-| Metric / Scenario | Nitro v3 (`node`) | Bloodlet (`bloodlet`) | Delta |
+| Metric / Scenario | Nitro v3 (`node`, 1p) | Bloodlet (`bloodlet`, 2p) | Delta |
 | --- | --- | --- | --- |
-| **Static (`/hello.txt`)** | 42.4–45.1k r/s (`p95 0.6–0.7ms`) | **99.6–100.1k r/s (`p95 0.3ms`)** | **~2.3× faster** |
-| **JSON API (`/api/ping`, unmodified `.ts`)** | 73.3–74.3k r/s (`p95 0.5ms`) | **94.3–94.8k r/s (`p95 0.3ms`)** | **~1.28× faster** |
-| **Cached API (`/api/cached`, SWR)** | 53.5–54.7k r/s (`p95 0.6ms`) | **106.4–107.9k r/s (`p95 0.2ms`)** | **~2.0× faster** |
-| **Native `.blood` (`/api/native-ping`)** | — | **105.2–107.4k r/s (`p95 0.3ms`)** | Zero JS / zero IPC |
-| **Dynamic SSR (`/`)** | 10.5k r/s (`p95 4.2–4.4ms`) | **10.1–10.3k r/s (`p95 4.4–4.5ms`)** | Parity (Vue SSR bound) |
-| **RSS tree (idle → loaded)** | 63.6 → 327–347 MB | **68.0 → 309–312 MB** | **15–35 MB leaner** |
-| **RSS self (idle → loaded)** | 63.6 → 327–347 MB | **4.4 → 5.4 MB** | Native edge |
-| **Conformance suite** | **40 / 40** | **43 / 43** | 100% parity + 3 native |
+| **Static (`/hello.txt`)** | 42.0–42.6k r/s (`p95 1.8ms`) | **162.7–164.9k r/s (`p95 0.7ms`)** | **~3.9× faster** |
+| **JSON API (`/api/ping`, unmodified `.ts`)** | 104.0–112.1k r/s (`p95 1.1ms`) | **132.3–133.5k r/s (`p95 0.6ms`)** | **~1.22× faster, ~2× lower p95** |
+| **Cached API (`/api/cached`, SWR)** | 46.5–47.9k r/s (`p95 1.8–1.9ms`) | **163.3–167.4k r/s (`p95 0.7ms`)** | **~3.5× faster** |
+| **Native `.blood` (`/api/native-ping`)** | — | **163.3–165.6k r/s (`p95 0.7ms`)** | Zero JS / zero IPC |
+| **Dynamic SSR (`/`)** | 9,027–9,086 r/s (`p95 11.8–12.0ms`) | **9,068–9,217 r/s (`p95 11.5–11.7ms`)** | Parity (Vue SSR bound) |
+| **Cold start** | 69–74 ms | **65–66 ms** | Faster |
+| **RSS tree (idle → loaded)** | 63.7 → 351–360 MB | **68.6 → 328–334 MB** | **23–25 MB leaner** |
+| **RSS self (idle → loaded)** | 63.7 → 351–360 MB | **4.5 → 14.1 MB** | Native edge |
+| **Conformance suite** | **50 / 50** | **53 / 53** | 100% parity + 3 native |
 
 Reproduce locally:
 
 ```bash
+pnpm build:pkg
 GYM_BUILDERS=nitro,blood pnpm gym
-GYM_BUILDERS=nitro,blood pnpm bench
+BENCH_CLIENTS=3 BENCH_CONCURRENCY=60 GYM_BUILDERS=nitro,blood pnpm bench
 ```
 
 ---
@@ -113,7 +115,10 @@ When a project has no `.blood` routes, `bloodlet` skips compilation and copies t
 | `BLOODLET_REUSEPORT` | `0` | Set `1` to enable `SO_REUSEPORT` on the TCP listener |
 | `BLOODLET_METRICS` | `0` | Set `1` to expose Prometheus metrics at `GET /_bloodlet/metrics` |
 | `BLOODLET_ACCESS_LOG` | `0` | Set `1` to emit structured JSON access logs on stderr |
-| `BLOODLET_TRUST_PROXY` | `0` | Set `1` to trust `X-Forwarded-*` headers |
+| `BLOODLET_TRUST_PROXY` | `0` | Set `1` to preserve incoming `X-Forwarded-*` / `Forwarded` headers (stripped by default) |
+| `BLOODLET_DRAIN_MS` | `5000` | Graceful shutdown drain deadline in milliseconds |
+| `BLOODLET_REQUEST_TIMEOUT_MS` | `60000` | Per-request worker timeout in milliseconds (`504 Gateway Timeout`) |
+| `BLOODLET_WORKER_STARTUP_MS` | `15000` | Startup handshake deadline per worker in milliseconds |
 | `NUXT_*` | — | Standard Nuxt runtimeConfig overrides (forwarded to workers) |
 
 ---

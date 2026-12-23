@@ -2,24 +2,34 @@ import { existsSync } from 'node:fs'
 import { chmod, copyFile, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { brotliCompressSync, constants as zlibConstants } from 'node:zlib'
+import { promisify } from 'node:util'
+import { brotliCompress as brotliCompressCb, constants as zlibConstants } from 'node:zlib'
 import { kServerApi } from '@nuxt/kit/internal'
 import { bundle as viteBundle } from '@nuxt/vite-server'
 import type { Nuxt, NuxtServerBuilderMeta } from '@nuxt/schema'
 import {
+  assertNoNativeShadowing,
   compileNativeBloodBinary,
   emitNativeRouteTypes,
   scanNativeBloodRoutes,
 } from './blood-routes.ts'
 import { buildWorkerScript } from './worker-template.ts'
 
-const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const RUNTIME_PATH = resolve(PACKAGE_DIR, 'src/runtime.ts')
+const brotliCompressAsync = promisify(brotliCompressCb)
+
+const SELF_DIR = dirname(fileURLToPath(import.meta.url))
+const PACKAGE_DIR = resolve(SELF_DIR, '..')
+const RUNTIME_PATH = existsSync(resolve(SELF_DIR, 'runtime.js'))
+  ? resolve(SELF_DIR, 'runtime.js')
+  : existsSync(resolve(SELF_DIR, 'runtime.mjs'))
+    ? resolve(SELF_DIR, 'runtime.mjs')
+    : resolve(SELF_DIR, 'runtime.ts')
 const H3_PATH = fileURLToPath(import.meta.resolve('h3'))
 const BLOOD_PKG_DIR = resolve(PACKAGE_DIR, 'blood')
 const DEFAULT_BLOOD_BIN = resolve(BLOOD_PKG_DIR, 'bloodlet')
 
 const SUPPORTED_PRESETS = new Set(['', 'node', 'node-server', 'blood', 'bloodlet', 'blood-native'])
+const SUPPORTED_STORAGE_DRIVERS = new Set(['memory', 'fs', 'fs-lite', 'fslite'])
 
 const BROTLI_MIN_BYTES = 256
 const BROTLI_MAX_BYTES = 1_048_576
@@ -39,26 +49,6 @@ const COMPRESSIBLE_EXTS = new Set([
   '.map',
 ])
 
-/**
- * Bloodlet — a native Blood (`anomalyco/blood`) HTTP/1.1 + WebSocket server
- * engine for Nuxt 5.
- *
- * Covers the self-hosted Nitro v3 / Nuxt 5 server surface:
- *  - `server/api/`, `server/routes/`, `server/middleware/`, `server/plugins/`,
- *    `server/tasks/`, `server/utils/` (auto-imported), and `server/assets/`
- *  - Opt-in native `.blood` endpoints (`server/api/*.blood`, `server/routes/*.blood`)
- *  - `nitro`, `nitro/storage`, `nitro/kv`, `nitro/cache`, `nitro/task`,
- *    `nitro/app`, and `nitro/h3` runtime modules
- *  - Native Blood `kqueue`/`epoll` keep-alive reactor, pre-encoded static serving
- *    (ETag/304, Range/206, Brotli + Gzip, 64 KiB chunked disk streaming for >1 MiB
- *    files, prerendered HTML), full `routeRules` (redirects w/ wildcards, headers,
- *    CORS, true background SWR, reverse proxy, `ssr: false`, `prerender`), RFC 6455
- *    WebSockets, multi-worker crash supervision, optional Prometheus metrics and
- *    JSON access logs, `nuxt dev`, and `nuxt generate`.
- *
- * Deployment presets for serverless/edge platforms (Cloudflare, Vercel, Netlify,
- * AWS Lambda, etc.) are intentionally rejected at build time.
- */
 export const meta: NuxtServerBuilderMeta = {
   contract: 1,
   serverApis: ['nuxt'],
@@ -84,7 +74,8 @@ const HTTP_METHODS = new Set([
 const SCRIPT_EXT_RE = /\.(?:[cm]?[jt]s)$/
 
 function assertSupportedPreset(nuxt: Nuxt): void {
-  const configured = String(nuxt.options.nitro?.preset ?? process.env.NITRO_PRESET ?? '')
+  const nitroCfg = (nuxt.options.nitro || {}) as Record<string, any>
+  const configured = String(nitroCfg.preset ?? process.env.NITRO_PRESET ?? '')
     .trim()
     .toLowerCase()
   if (!SUPPORTED_PRESETS.has(configured)) {
@@ -158,13 +149,16 @@ function fileToTaskName(relPath: string): string {
     .join(':')
 }
 
-async function readServerAssetsBase64(assetsDir: string): Promise<Record<string, string>> {
-  const rels = await listRelativeFiles(assetsDir)
+async function readServerAssetsBase64(assetsDirs: string[]): Promise<Record<string, string>> {
   const out: Record<string, string> = {}
-  for (const rel of rels) {
-    const key = rel.replace(/^\//, '')
-    const data = await readFile(join(assetsDir, key))
-    out[key] = data.toString('base64')
+  // Process base layers first so higher-priority layers override
+  for (const assetsDir of [...assetsDirs].reverse()) {
+    const rels = await listRelativeFiles(assetsDir)
+    for (const rel of rels) {
+      const key = rel.replace(/^\//, '')
+      const data = await readFile(join(assetsDir, key))
+      out[key] = data.toString('base64')
+    }
   }
   return out
 }
@@ -172,62 +166,93 @@ async function readServerAssetsBase64(assetsDir: string): Promise<Record<string,
 interface ServerUtilExport {
   name: string
   file: string
+  isDefault?: boolean
 }
 
-async function scanServerUtils(utilsDir: string): Promise<ServerUtilExport[]> {
-  const rels = (await listRelativeFiles(utilsDir)).filter((r) => SCRIPT_EXT_RE.test(r))
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+async function scanServerUtils(utilsDirs: string[]): Promise<ServerUtilExport[]> {
   const exportsList: ServerUtilExport[] = []
   const seen = new Set<string>()
 
-  for (const rel of rels) {
-    const absFile = resolve(utilsDir, rel.slice(1))
-    const src = await readFile(absFile, 'utf8')
-    const names = new Set<string>()
+  for (const utilsDir of utilsDirs) {
+    const rels = (await listRelativeFiles(utilsDir)).filter((r) => SCRIPT_EXT_RE.test(r))
+    for (const rel of rels) {
+      const absFile = resolve(utilsDir, rel.slice(1))
+      const src = await readFile(absFile, 'utf8')
+      const names = new Set<string>()
 
-    for (const m of src.matchAll(/\bexport\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/g)) {
-      names.add(m[1])
-    }
-    for (const m of src.matchAll(/\bexport\s+(?:const|let|var|class)\s+([A-Za-z_$][\w$]*)/g)) {
-      names.add(m[1])
-    }
-    for (const m of src.matchAll(/\bexport\s*\{([^}]+)\}/g)) {
-      for (const part of m[1].split(',')) {
-        const cleaned = part.trim()
-        if (!cleaned) continue
-        const asMatch = cleaned.match(/\bas\s+([A-Za-z_$][\w$]*)$/)
-        const ident = asMatch ? asMatch[1] : cleaned.match(/^([A-Za-z_$][\w$]*)$/)?.[1]
-        if (ident && ident !== 'default') names.add(ident)
+      for (const m of src.matchAll(/\bexport\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/g)) {
+        names.add(m[1])
       }
-    }
+      for (const m of src.matchAll(/\bexport\s+(?:const|let|var|class)\s+([A-Za-z_$][\w$]*)/g)) {
+        names.add(m[1])
+      }
+      for (const m of src.matchAll(/\bexport\s*\{([^}]+)\}/g)) {
+        for (const part of m[1].split(',')) {
+          const cleaned = part.trim()
+          if (!cleaned || cleaned.startsWith('type ')) continue
+          const asMatch = cleaned.match(/\bas\s+([A-Za-z_$][\w$]*)$/)
+          const ident = asMatch ? asMatch[1] : cleaned.match(/^([A-Za-z_$][\w$]*)$/)?.[1]
+          if (ident && ident !== 'default') names.add(ident)
+        }
+      }
 
-    for (const name of names) {
-      if (!seen.has(name)) {
-        seen.add(name)
-        exportsList.push({ name, file: absFile })
+      for (const name of names) {
+        if (!seen.has(name)) {
+          seen.add(name)
+          exportsList.push({ name, file: absFile })
+        }
       }
     }
   }
   return exportsList
 }
 
-async function precompressPublicBrotli(publicDir: string, publicFiles: string[]): Promise<void> {
-  for (const rel of publicFiles) {
-    if (rel.endsWith('.br') || rel.endsWith('.gz')) continue
-    const ext = extname(rel).toLowerCase()
-    if (!COMPRESSIBLE_EXTS.has(ext)) continue
-    const full = join(publicDir, rel.slice(1))
-    const st = await stat(full).catch(() => null)
-    if (!st || !st.isFile() || st.size < BROTLI_MIN_BYTES || st.size > BROTLI_MAX_BYTES) continue
-    const raw = await readFile(full)
-    const compressed = brotliCompressSync(raw, {
-      params: {
-        [zlibConstants.BROTLI_PARAM_QUALITY]: 6,
-      },
-    })
-    if (compressed.length < raw.length) {
-      await writeFile(full + '.br', compressed)
+function collectDeclaredOrImportedIdentifiers(code: string): Set<string> {
+  const declared = new Set<string>()
+  // Match multi-line ESM import declarations cleanly
+  for (const m of code.matchAll(/\bimport\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"][^'"]+['"]/g)) {
+    const clause = m[1]
+    for (const id of clause.matchAll(/\b([A-Za-z_$][\w$]*)\b/g)) {
+      if (id[1] !== 'as' && id[1] !== 'type') declared.add(id[1])
     }
   }
+  for (const m of code.matchAll(/\b(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)\b/g)) {
+    declared.add(m[1])
+  }
+  return declared
+}
+
+async function precompressPublicBrotli(publicDir: string, publicFiles: string[]): Promise<void> {
+  const targets = publicFiles.filter((rel) => {
+    if (rel.endsWith('.br') || rel.endsWith('.gz')) return false
+    return COMPRESSIBLE_EXTS.has(extname(rel).toLowerCase())
+  })
+  const concurrency = 8
+  let idx = 0
+
+  async function worker() {
+    while (idx < targets.length) {
+      const rel = targets[idx++]
+      const full = join(publicDir, rel.slice(1))
+      const st = await stat(full).catch(() => null)
+      if (!st || !st.isFile() || st.size < BROTLI_MIN_BYTES || st.size > BROTLI_MAX_BYTES) continue
+      const raw = await readFile(full)
+      const compressed = await brotliCompressAsync(raw, {
+        params: {
+          [zlibConstants.BROTLI_PARAM_QUALITY]: 6,
+        },
+      })
+      if (compressed.length < raw.length) {
+        await writeFile(full + '.br', compressed)
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, () => worker()))
 }
 
 function buildStandaloneStartScript(): string {
@@ -245,6 +270,7 @@ const child = spawn(bin, [], {
   env: {
     ...process.env,
     BLOODLET_MANIFEST: manifest,
+    BLOODLET_WORKER_BIN: process.env.BLOODLET_WORKER_BIN || process.execPath,
   },
 })
 
@@ -259,6 +285,26 @@ child.on('exit', (code, signal) => {
   process.exit(code ?? 0)
 })
 `
+}
+
+function getLayerServerDirs(nuxt: Nuxt): string[] {
+  const dirs: string[] = []
+  const seen = new Set<string>()
+  const layers = Array.isArray((nuxt.options as any)._layers) ? (nuxt.options as any)._layers : []
+  for (const layer of layers) {
+    const root = layer?.cwd || layer?.config?.rootDir
+    if (!root) continue
+    const sdir = resolve(root, 'server')
+    if (!seen.has(sdir) && existsSync(sdir)) {
+      seen.add(sdir)
+      dirs.push(sdir)
+    }
+  }
+  const primary = resolve(nuxt.options.rootDir, 'server')
+  if (!seen.has(primary)) {
+    dirs.unshift(primary)
+  }
+  return dirs
 }
 
 const VIRTUAL_RUNTIME_ID = 'virtual:blood-server/runtime'
@@ -278,81 +324,121 @@ const NITRO_VIRTUAL_MODULES = new Set([
 export async function bundle(nuxt: Nuxt): Promise<void> {
   assertSupportedPreset(nuxt)
 
-  const serverDir = resolve(nuxt.options.rootDir, 'server')
-  const apiDir = resolve(serverDir, 'api')
-  const routesDir = resolve(serverDir, 'routes')
-  const middlewareDir = resolve(serverDir, 'middleware')
-  const pluginsDir = resolve(serverDir, 'plugins')
-  const tasksDir = resolve(serverDir, 'tasks')
-  const utilsDir = resolve(serverDir, 'utils')
-  const assetsDir = resolve(serverDir, 'assets')
+  const serverDirs = getLayerServerDirs(nuxt)
+  const primaryServerDir = resolve(nuxt.options.rootDir, 'server')
 
-  const [
-    apiFiles,
-    routeFiles,
-    middlewareFiles,
-    pluginFiles,
-    taskFiles,
-    utilExports,
-    serverAssetsMap,
-    nativeBloodRoutes,
-  ] = await Promise.all([
-    listRelativeFiles(apiDir),
-    listRelativeFiles(routesDir),
-    listRelativeFiles(middlewareDir),
-    listRelativeFiles(pluginsDir),
-    listRelativeFiles(tasksDir),
-    scanServerUtils(utilsDir),
-    readServerAssetsBase64(assetsDir),
-    scanNativeBloodRoutes(serverDir),
+  // Scan all layers (primary first, base layers fallback)
+  const seenApiRoutes = new Set<string>()
+  const seenRoutePaths = new Set<string>()
+  const seenTasks = new Set<string>()
+  const absMiddlewares: string[] = []
+  const absPlugins: string[] = []
+  const taskEntries: Array<{ name: string; file: string }> = []
+  const discoveredTsRoutes: Array<{ route: string; method?: string }> = []
+
+  // Also preserve module-registered middleware from nuxt.options.serverHandlers
+  for (const h of nuxt.options.serverHandlers || []) {
+    if ((h as any).middleware && typeof (h as any).handler === 'string') {
+      absMiddlewares.push((h as any).handler)
+    }
+  }
+
+  for (const sdir of serverDirs) {
+    const apiDir = resolve(sdir, 'api')
+    const routesDir = resolve(sdir, 'routes')
+    const middlewareDir = resolve(sdir, 'middleware')
+    const pluginsDir = resolve(sdir, 'plugins')
+    const tasksDir = resolve(sdir, 'tasks')
+
+    const [apiFiles, routeFiles, middlewareFiles, pluginFiles, taskFiles] = await Promise.all([
+      listRelativeFiles(apiDir),
+      listRelativeFiles(routesDir),
+      listRelativeFiles(middlewareDir),
+      listRelativeFiles(pluginsDir),
+      listRelativeFiles(tasksDir),
+    ])
+
+    for (const rel of apiFiles) {
+      if (!SCRIPT_EXT_RE.test(rel)) continue
+      const { route, method } = fileToRoute(rel, '/api')
+      const key = `${method || '*'}:${route}`
+      if (seenApiRoutes.has(key)) continue
+      seenApiRoutes.add(key)
+      discoveredTsRoutes.push({ route, method })
+      nuxt.options.serverHandlers.push({
+        route,
+        method,
+        handler: resolve(apiDir, rel.slice(1)),
+        [kServerApi]: 'nuxt',
+      } as any)
+    }
+
+    for (const rel of routeFiles) {
+      if (!SCRIPT_EXT_RE.test(rel)) continue
+      const { route, method } = fileToRoute(rel, '')
+      const key = `${method || '*'}:${route}`
+      if (seenRoutePaths.has(key)) continue
+      seenRoutePaths.add(key)
+      discoveredTsRoutes.push({ route, method })
+      nuxt.options.serverHandlers.push({
+        route,
+        method,
+        handler: resolve(routesDir, rel.slice(1)),
+        [kServerApi]: 'nuxt',
+      } as any)
+    }
+
+    for (const rel of middlewareFiles) {
+      if (SCRIPT_EXT_RE.test(rel)) absMiddlewares.push(resolve(middlewareDir, rel.slice(1)))
+    }
+    for (const rel of pluginFiles) {
+      if (SCRIPT_EXT_RE.test(rel)) absPlugins.push(resolve(pluginsDir, rel.slice(1)))
+    }
+    for (const rel of taskFiles) {
+      if (!SCRIPT_EXT_RE.test(rel)) continue
+      const name = fileToTaskName(rel)
+      if (seenTasks.has(name)) continue
+      seenTasks.add(name)
+      taskEntries.push({ name, file: resolve(tasksDir, rel.slice(1)) })
+    }
+  }
+
+  const [utilExports, serverAssetsMap, nativeBloodRoutes] = await Promise.all([
+    scanServerUtils(serverDirs.map((d) => resolve(d, 'utils'))),
+    readServerAssetsBase64(serverDirs.map((d) => resolve(d, 'assets'))),
+    scanNativeBloodRoutes(primaryServerDir),
   ])
 
-  await emitNativeRouteTypes(nuxt.options.buildDir, nativeBloodRoutes)
-
-  for (const rel of apiFiles) {
-    if (!SCRIPT_EXT_RE.test(rel)) continue
-    const { route, method } = fileToRoute(rel, '/api')
-    nuxt.options.serverHandlers.push({
-      route,
-      method,
-      handler: resolve(apiDir, rel.slice(1)),
-      [kServerApi]: 'nuxt',
-    } as any)
+  if (nativeBloodRoutes.length > 0) {
+    assertNoNativeShadowing(nativeBloodRoutes, discoveredTsRoutes)
+    if (nuxt.options.dev) {
+      console.warn(
+        `[bloodlet] Found ${nativeBloodRoutes.length} native .blood endpoint(s). ` +
+          `Native .blood routes are compiled during \`nuxt build\` and are not executed by the Vite dev server.`,
+      )
+    }
   }
 
-  for (const rel of routeFiles) {
-    if (!SCRIPT_EXT_RE.test(rel)) continue
-    const { route, method } = fileToRoute(rel, '')
-    nuxt.options.serverHandlers.push({
-      route,
-      method,
-      handler: resolve(routesDir, rel.slice(1)),
-      [kServerApi]: 'nuxt',
-    } as any)
-  }
+  const typesPath = await emitNativeRouteTypes(nuxt.options.buildDir, nativeBloodRoutes)
+  nuxt.hook('prepare:types', ({ references }) => {
+    references.push({ path: relative(nuxt.options.buildDir, typesPath) })
+  })
 
-  const absMiddlewares = middlewareFiles
-    .filter((rel) => SCRIPT_EXT_RE.test(rel))
-    .map((rel) => resolve(middlewareDir, rel.slice(1)))
-
-  const absPlugins = pluginFiles
-    .filter((rel) => SCRIPT_EXT_RE.test(rel))
-    .map((rel) => resolve(pluginsDir, rel.slice(1)))
-
-  const taskEntries = taskFiles
-    .filter((rel) => SCRIPT_EXT_RE.test(rel))
-    .map((rel) => ({
-      name: fileToTaskName(rel),
-      file: resolve(tasksDir, rel.slice(1)),
-    }))
-
-  // Collect configured nitro.storage mounts (memory / fs / fs-lite) + server/assets mount
+  // Validate configured nitro.storage mounts (fail loudly on unsupported external drivers like redis!)
   const storageMounts: Array<{ base: string; driver: string; dir?: string; assets?: Record<string, string> }> = []
-  const rawStorage = (nuxt.options.nitro?.storage || {}) as Record<string, any>
+  const nitroOpts = (nuxt.options.nitro || {}) as Record<string, any>
+  const rawStorage = (nitroOpts.storage || nitroOpts.kv || {}) as Record<string, any>
   for (const [base, cfg] of Object.entries(rawStorage)) {
     if (!cfg) continue
     const driver = String(cfg.driver || 'memory')
-    if (driver === 'fs' || driver === 'fs-lite' || driver === 'fsLite') {
+    const driverLow = driver.toLowerCase()
+    if (!SUPPORTED_STORAGE_DRIVERS.has(driverLow)) {
+      throw new Error(
+        `[bloodlet] Unsupported storage driver "${driver}" for mount "${base}". ` +
+          `Supported built-in drivers are "memory" and "fs"/"fs-lite".`,
+      )
+    }
+    if (driverLow === 'fs' || driverLow === 'fs-lite' || driverLow === 'fslite') {
       storageMounts.push({
         base,
         driver: 'fs-lite',
@@ -366,13 +452,13 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
     storageMounts.push({ base: 'assets:server', driver: 'assets', assets: serverAssetsMap })
   }
 
-  const scheduledTasks = (nuxt.options.nitro?.scheduledTasks || {}) as Record<string, string | string[]>
-  const serverDirWithSep = serverDir.endsWith(sep) ? serverDir : serverDir + sep
+  const scheduledTasks = (nitroOpts.scheduledTasks || {}) as Record<string, string | string[]>
+  const serverDirPrefixes = serverDirs.map((d) => (d.endsWith(sep) ? d : d + sep))
+  const isInServerDir = (p: string) => serverDirPrefixes.some((pref) => p.startsWith(pref))
 
   nuxt.options.vite.plugins ??= []
 
-  // Bypass Nuxt's Vue-app ImpoundPlugin strictly in the server environment for
-  // server/{api,routes,middleware,plugins,tasks,utils} and nitro/* virtual shims.
+  // Bypass Nuxt's Vue-app ImpoundPlugin strictly in the server environment
   nuxt.options.vite.plugins.unshift({
     name: 'bloodlet:resolve-server-files',
     enforce: 'pre',
@@ -383,11 +469,11 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         if (id === VIRTUAL_RUNTIME_ID) return RESOLVED_VIRTUAL_RUNTIME_ID
         if (NITRO_VIRTUAL_MODULES.has(id)) return NITRO_VIRTUAL_PREFIX + id
         if (
-          id.startsWith(serverDirWithSep) &&
+          isInServerDir(id) &&
           importer &&
           (importer.includes('server-handlers.mjs') ||
             importer === RESOLVED_VIRTUAL_RUNTIME_ID ||
-            importer.startsWith(serverDirWithSep))
+            isInServerDir(importer))
         ) {
           return id
         }
@@ -420,7 +506,6 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
             `export { defineWebSocketHandler } from ${rt}`,
           ].join('\n')
         }
-        // 'nitro'
         return [
           `export { definePlugin, defineNitroPlugin, defineWebSocketHandler, html, useNitroApp, useNitroHooks, useStorage, defineCachedFunction, defineCachedHandler, defineCachedEventHandler, defineTask, runTask } from ${rt}`,
           `export { defineHandler, defineEventHandler, createError, serverFetch } from 'nuxt/server'`,
@@ -430,7 +515,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
     },
   } as any)
 
-  // Auto-import exports from `server/utils/*` into `server/{api,routes,middleware,plugins,tasks}/*`.
+  // Auto-import exports from `server/utils/*` into server files (handles multi-line imports & `$` names)
   if (utilExports.length > 0) {
     nuxt.options.vite.plugins.push({
       name: 'bloodlet:server-utils-autoimport',
@@ -438,20 +523,18 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
       applyToEnvironment: (env: any) => env?.config?.consumer === 'server',
       transform(code: string, id: string) {
         const cleanId = id.split('?')[0]
-        if (!cleanId.startsWith(serverDirWithSep) || !SCRIPT_EXT_RE.test(cleanId)) return
+        if (!isInServerDir(cleanId) || !SCRIPT_EXT_RE.test(cleanId)) return
 
+        const alreadyDeclared = collectDeclaredOrImportedIdentifiers(code)
         const importsByFile = new Map<string, string[]>()
+
         for (const u of utilExports) {
           if (u.file === cleanId) continue
-          if (!new RegExp(`\\b${u.name}\\b`).test(code)) continue
-          // Skip if already imported or declared locally in this file
-          if (
-            new RegExp(
-              `(?:import\\b[^\\n]*\\b${u.name}\\b|(?:function|const|let|var|class)\\s+${u.name}\\b)`,
-            ).test(code)
-          ) {
-            continue
-          }
+          if (alreadyDeclared.has(u.name)) continue
+          const escaped = escapeRegExp(u.name)
+          // Require whole-word identifier not preceded by `.` (member access)
+          const usageRe = new RegExp(`(?<!\\.)\\b${escaped}\\b`)
+          if (!usageRe.test(code)) continue
           const list = importsByFile.get(u.file) ?? []
           list.push(u.name)
           importsByFile.set(u.file, list)
@@ -462,10 +545,12 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         for (const [file, names] of importsByFile.entries()) {
           preamble.push(`import { ${names.join(', ')} } from ${JSON.stringify(file)};`)
         }
-        return preamble.join('\n') + '\n' + code
+        return { code: preamble.join('\n') + '\n' + code, map: null }
       },
     } as any)
   }
+
+  const isDev = Boolean(nuxt.options.dev)
 
   nuxt.options.vite.plugins.push({
     name: 'bloodlet:runtime-bridge',
@@ -495,6 +580,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `export { bridgeBloodServerHooks }`,
         ...mwImports,
         ...pluginImports,
+        `const IS_DEV = ${JSON.stringify(isDev)}`,
         `export const middlewares = [${mwList}]`,
         `const plugins = [${pluginList}]`,
         `const storageMounts = ${JSON.stringify(storageMounts)}`,
@@ -515,14 +601,27 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `  if (_stopCron) { _stopCron(); _stopCron = null }`,
         `  try { await useNitroApp().hooks.callHook('close') } catch {}`,
         `}`,
+        `const HEADER_NAME_RE = /^[!#$%&'*+\\-.^_\`|~0-9A-Za-z]+$/`,
+        `function assertValidHeader(name, value) {`,
+        `  const n = String(name)`,
+        `  if (!HEADER_NAME_RE.test(n)) throw new TypeError('Invalid header name: ' + n)`,
+        `  const v = String(value)`,
+        `  if (v.includes('\\r') || v.includes('\\n') || v.includes('\\0')) throw new TypeError('Invalid header value')`,
+        `  return [n.toLowerCase(), v]`,
+        `}`,
         `class FastHeaders {`,
         `  constructor() { this._map = new Map(); this._cookies = [] }`,
-        `  set(k, v) { const lk = String(k).toLowerCase(); if (lk === 'set-cookie') { this._cookies = [String(v)] } else { this._map.set(lk, String(v)) } }`,
-        `  append(k, v) { const lk = String(k).toLowerCase(); if (lk === 'set-cookie') { this._cookies.push(String(v)) } else { const prev = this._map.get(lk); this._map.set(lk, prev === undefined ? String(v) : prev + ', ' + String(v)) } }`,
+        `  set(k, v) { const [lk, sv] = assertValidHeader(k, v); if (lk === 'set-cookie') { this._cookies = [sv] } else { this._map.set(lk, sv) } }`,
+        `  append(k, v) { const [lk, sv] = assertValidHeader(k, v); if (lk === 'set-cookie') { this._cookies.push(sv) } else { const prev = this._map.get(lk); this._map.set(lk, prev === undefined ? sv : prev + ', ' + sv) } }`,
         `  get(k) { const lk = String(k).toLowerCase(); if (lk === 'set-cookie') return this._cookies.length ? this._cookies.join(', ') : null; const v = this._map.get(lk); return v === undefined ? null : v }`,
+        `  getSetCookie() { return this._cookies.slice() }`,
         `  has(k) { const lk = String(k).toLowerCase(); return lk === 'set-cookie' ? this._cookies.length > 0 : this._map.has(lk) }`,
         `  delete(k) { const lk = String(k).toLowerCase(); if (lk === 'set-cookie') this._cookies = []; else this._map.delete(lk) }`,
         `  *entries() { for (const pair of this._map.entries()) yield pair; for (let i = 0; i < this._cookies.length; i++) yield ['set-cookie', this._cookies[i]] }`,
+        `  *keys() { for (const [k] of this.entries()) yield k }`,
+        `  *values() { for (const [, v] of this.entries()) yield v }`,
+        `  forEach(cb, thisArg) { for (const [k, v] of this.entries()) cb.call(thisArg, v, k, this) }`,
+        `  [Symbol.iterator]() { return this.entries() }`,
         `  toRaw(defaultContentType) {`,
         `    let out = ''`,
         `    let hasCt = false`,
@@ -537,10 +636,11 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `  }`,
         `}`,
         `class LazyReqHeaders {`,
-        `  constructor(raw) { this._raw = raw; this._map = null }`,
+        `  constructor(raw) { this._raw = raw; this._map = null; this._cookies = null }`,
         `  _parse() {`,
         `    if (this._map !== null) return this._map`,
         `    const m = new Map()`,
+        `    const cookies = []`,
         `    const raw = this._raw`,
         `    if (raw) {`,
         `      let pos = 0; const len = raw.length`,
@@ -551,6 +651,7 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `          if (colon > pos && colon < end) {`,
         `            const k = raw.slice(pos, colon).trim().toLowerCase()`,
         `            const v = raw.slice(colon + 1, end).trim()`,
+        `            if (k === 'set-cookie') cookies.push(v)`,
         `            const prev = m.get(k)`,
         `            m.set(k, prev === undefined ? v : prev + ', ' + v)`,
         `          }`,
@@ -558,20 +659,51 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `        pos = end + 2`,
         `      }`,
         `    }`,
-        `    this._map = m; return m`,
+        `    this._map = m; this._cookies = cookies; return m`,
         `  }`,
         `  get(k) { const v = this._parse().get(String(k).toLowerCase()); return v === undefined ? null : v }`,
+        `  getSetCookie() { this._parse(); return this._cookies.slice() }`,
         `  has(k) { return this._parse().has(String(k).toLowerCase()) }`,
         `  entries() { return this._parse().entries() }`,
+        `  keys() { return this._parse().keys() }`,
+        `  values() { return this._parse().values() }`,
+        `  forEach(cb, thisArg) { for (const [k, v] of this._parse().entries()) cb.call(thisArg, v, k, this) }`,
         `  [Symbol.iterator]() { return this._parse().entries() }`,
         `}`,
+        `function hasUnsafeDotSegment(pathname) {`,
+        `  const low = pathname.toLowerCase()`,
+        `  if (low.includes('%2e') || low.includes('%2f') || low.includes('%5c') || low.includes('\\\\')) return true`,
+        `  const segs = pathname.split('/')`,
+        `  for (let i = 0; i < segs.length; i++) { if (segs[i] === '.' || segs[i] === '..') return true }`,
+        `  return false`,
+        `}`,
+        `function applyErrorHeaders(err, resHeaders) {`,
+        `  const eh = err?.headers`,
+        `  if (!eh) return`,
+        `  if (typeof eh.entries === 'function') {`,
+        `    for (const [k, v] of eh.entries()) { try { if (k.toLowerCase() === 'set-cookie') resHeaders.append(k, v); else resHeaders.set(k, v) } catch {} }`,
+        `  } else if (typeof eh === 'object') {`,
+        `    for (const [k, v] of Object.entries(eh)) { try { if (v !== undefined) resHeaders.set(k, String(v)) } catch {} }`,
+        `  }`,
+        `}`,
+        `function formatFastError(err, resHeaders) {`,
+        `  const explicitStatus = typeof err?.status === 'number' ? err.status : (typeof err?.statusCode === 'number' ? err.statusCode : null)`,
+        `  const status = explicitStatus || 500`,
+        `  const statusText = err?.statusText || err?.statusMessage || ''`,
+        `  applyErrorHeaders(err, resHeaders)`,
+        `  const isInternal = status >= 500 && !explicitStatus && !IS_DEV`,
+        `  const message = isInternal ? 'Internal Server Error' : (err?.message || statusText || 'Internal Server Error')`,
+        `  const payload = { error: true, status, statusText, message }`,
+        `  if (!isInternal && err?.data !== undefined) payload.data = err.data`,
+        `  return { kind: 'fast', status, headers: resHeaders.toRaw('application/json;charset=utf-8'), body: JSON.stringify(payload) }`,
+        `}`,
         `function finishFastResult(result, resHeaders, res) {`,
-        `  if (result instanceof Error) throw result`,
+        `  if (result instanceof Error) return formatFastError(result, resHeaders)`,
         `  if (result instanceof Response) {`,
         `    const merged = new Headers(result.headers)`,
         `    for (const [k, v] of resHeaders.entries()) {`,
         `      if (k === 'set-cookie') merged.append(k, v)`,
-        `      else merged.set(k, v)`,
+        `      else if (!merged.has(k)) merged.set(k, v)`,
         `    }`,
         `    return { kind: 'web', response: new Response(result.body, { status: result.status, statusText: result.statusText, headers: merged }) }`,
         `  }`,
@@ -585,6 +717,16 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `  if (result instanceof Uint8Array || Buffer.isBuffer(result)) {`,
         `    return { kind: 'fast', status, headers: resHeaders.toRaw('application/octet-stream'), body: result }`,
         `  }`,
+        `  if (result instanceof ArrayBuffer) {`,
+        `    return { kind: 'fast', status, headers: resHeaders.toRaw('application/octet-stream'), body: new Uint8Array(result) }`,
+        `  }`,
+        `  if (ArrayBuffer.isView(result)) {`,
+        `    return { kind: 'fast', status, headers: resHeaders.toRaw('application/octet-stream'), body: new Uint8Array(result.buffer, result.byteOffset, result.byteLength) }`,
+        `  }`,
+        `  if (typeof Blob !== 'undefined' && result instanceof Blob) {`,
+        `    const ct = result.type || 'application/octet-stream'`,
+        `    return result.arrayBuffer().then((ab) => ({ kind: 'fast', status, headers: resHeaders.toRaw(ct), body: new Uint8Array(ab) }))`,
+        `  }`,
         `  if (result instanceof ReadableStream) {`,
         `    const h = new Headers()`,
         `    for (const [k, v] of resHeaders.entries()) {`,
@@ -594,13 +736,6 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `  }`,
         `  const body = typeof result === 'bigint' ? result.toString() : JSON.stringify(result)`,
         `  return { kind: 'fast', status, headers: resHeaders.toRaw('application/json;charset=UTF-8'), body }`,
-        `}`,
-        `function formatFastError(err, resHeaders) {`,
-        `  const status = typeof err?.status === 'number' ? err.status : (typeof err?.statusCode === 'number' ? err.statusCode : 500)`,
-        `  const statusText = err?.statusText || err?.statusMessage || ''`,
-        `  const message = err?.message || statusText || 'Internal Server Error'`,
-        `  const body = JSON.stringify({ error: true, status, statusText, message, data: err?.data })`,
-        `  return { kind: 'fast', status, headers: resHeaders.toRaw('application/json;charset=utf-8'), body }`,
         `}`,
         `export function createBloodWsResolver(findServerHandler) {`,
         `  return function resolveWs(pathname) {`,
@@ -613,26 +748,56 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `  return function bloodDispatch(method, target, rawHeaders, bodyBuf) {`,
         `    const qIdx = target.indexOf('?')`,
         `    const pathname = qIdx === -1 ? target : target.slice(0, qIdx)`,
+        `    if (hasUnsafeDotSegment(pathname)) {`,
+        `      return { kind: 'fast', status: 400, headers: 'content-type: text/plain; charset=utf-8\\r\\n', body: 'Bad Request' }`,
+        `    }`,
         `    let route = findServerHandler(method, pathname)`,
         `    if (!route && method === 'HEAD') route = findServerHandler('GET', pathname)`,
         `    if (!route || !route.data || !route.data.handlers || route.data.handlers.length === 0) return undefined`,
         `    const reqHeaders = new LazyReqHeaders(rawHeaders)`,
-        `    const ct = reqHeaders.get('content-type')`,
-        `    if (ct && ct.toLowerCase().includes('multipart/form-data')) return undefined`,
+        `    // Keep LazyReqHeaders truly lazy on bodyless GET/HEAD requests!`,
+        `    if (method !== 'GET' && method !== 'HEAD') {`,
+        `      const ct = reqHeaders.get('content-type')`,
+        `      if (ct && (ct.toLowerCase().includes('multipart/form-data') || ct.toLowerCase().includes('application/x-www-form-urlencoded'))) {`,
+        `        return undefined`,
+        `      }`,
+        `    }`,
         `    const resHeaders = new FastHeaders()`,
+        `    let cachedFullUrl = null`,
         `    let parsedUrl = null`,
-        `    const fullUrl = 'http://localhost' + target`,
+        `    let realWebReq = null`,
+        `    const getFullUrl = () => {`,
+        `      if (cachedFullUrl !== null) return cachedFullUrl`,
+        `      const host = reqHeaders.get('host') || 'localhost'`,
+        `      const proto = (reqHeaders.get('x-forwarded-proto') || 'http').split(',')[0].trim() || 'http'`,
+        `      cachedFullUrl = proto + '://' + host + target`,
+        `      return cachedFullUrl`,
+        `    }`,
+        `    const getRealReq = () => {`,
+        `      if (realWebReq !== null) return realWebReq`,
+        `      const h = new Headers()`,
+        `      for (const [k, v] of reqHeaders.entries()) { try { h.append(k, v) } catch {} }`,
+        `      realWebReq = method === 'GET' || method === 'HEAD'`,
+        `        ? new Request(getFullUrl(), { method, headers: h })`,
+        `        : new Request(getFullUrl(), { method, headers: h, body: bodyBuf && bodyBuf.length > 0 ? bodyBuf : undefined })`,
+        `      return realWebReq`,
+        `    }`,
         `    const event = {`,
         `      req: {`,
         `        method,`,
-        `        url: fullUrl,`,
+        `        get url() { return getFullUrl() },`,
         `        headers: reqHeaders,`,
         `        text: () => Promise.resolve(bodyBuf ? bodyBuf.toString('utf8') : ''),`,
         `        json: () => Promise.resolve(JSON.parse(bodyBuf ? bodyBuf.toString('utf8') : '')),`,
         `        bytes: () => Promise.resolve(bodyBuf ? new Uint8Array(bodyBuf) : new Uint8Array(0)),`,
         `        arrayBuffer: () => Promise.resolve(bodyBuf ? bodyBuf.buffer.slice(bodyBuf.byteOffset, bodyBuf.byteOffset + bodyBuf.byteLength) : new ArrayBuffer(0)),`,
+        `        formData: () => getRealReq().formData(),`,
+        `        blob: () => getRealReq().blob(),`,
+        `        clone: () => getRealReq().clone(),`,
+        `        get body() { return getRealReq().body },`,
+        `        get signal() { return getRealReq().signal },`,
         `      },`,
-        `      get url() { return parsedUrl || (parsedUrl = new URL(fullUrl)) },`,
+        `      get url() { return parsedUrl || (parsedUrl = new URL(getFullUrl())) },`,
         `      set url(v) { parsedUrl = v },`,
         `      res: { headers: resHeaders, status: 200, statusText: '' },`,
         `      context: { params: route.params || {} },`,
@@ -642,27 +807,41 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `    const hasBeforeResHook = Boolean(nitroHooks._hooks?.beforeResponse?.length)`,
         `    const hasAfterResHook = Boolean(nitroHooks._hooks?.afterResponse?.length)`,
         `    const finalize = (out) => {`,
+        `      if (out && typeof out.then === 'function') {`,
+        `        return out.then((resolved) => {`,
+        `          if (hasAfterResHook) Promise.resolve(nitroHooks.callHook('afterResponse', event, resolved)).catch(() => {})`,
+        `          return resolved`,
+        `        }, (err) => {`,
+        `          useNitroApp().captureError(err, { event })`,
+        `          const formatted = formatFastError(err, resHeaders)`,
+        `          if (hasAfterResHook) Promise.resolve(nitroHooks.callHook('afterResponse', event, formatted)).catch(() => {})`,
+        `          return formatted`,
+        `        })`,
+        `      }`,
         `      if (hasAfterResHook) Promise.resolve(nitroHooks.callHook('afterResponse', event, out)).catch(() => {})`,
         `      return out`,
+        `    }`,
+        `    const finishBox = async (val) => {`,
+        `      const responseBox = { body: val }`,
+        `      if (hasBeforeResHook) await nitroHooks.callHook('beforeResponse', event, responseBox)`,
+        `      return finalize(await finishFastResult(responseBox.body, resHeaders, event.res))`,
         `    }`,
         `    const runAsync = async (mwIdx, mwPromise, needsReqHook) => {`,
         `      try {`,
         `        if (needsReqHook) await nitroHooks.callHook('request', event)`,
         `        if (mwPromise !== undefined) {`,
         `          const out = await mwPromise`,
-        `          if (out !== undefined) return finalize(finishFastResult(out, resHeaders, event.res))`,
+        `          if (out !== undefined) return await finishBox(out)`,
         `        }`,
         `        for (let i = mwIdx; i < middlewares.length; i++) {`,
         `          const out = await middlewares[i](event)`,
-        `          if (out !== undefined) return finalize(finishFastResult(out, resHeaders, event.res))`,
+        `          if (out !== undefined) return await finishBox(out)`,
         `        }`,
         `        const result = await route.data.handlers[0](event)`,
-        `        const responseBox = { body: result }`,
-        `        if (hasBeforeResHook) await nitroHooks.callHook('beforeResponse', event, responseBox)`,
-        `        return finalize(finishFastResult(responseBox.body, resHeaders, event.res))`,
+        `        return await finishBox(result)`,
         `      } catch (err) {`,
         `        useNitroApp().captureError(err, { event })`,
-        `        return formatFastError(err, resHeaders)`,
+        `        return finalize(formatFastError(err, resHeaders))`,
         `      }`,
         `    }`,
         `    if (hasReqHook || hasBeforeResHook) return runAsync(0, undefined, hasReqHook)`,
@@ -678,37 +857,53 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         `      if (result && typeof result.then === 'function') {`,
         `        return result.then(`,
         `          (r) => finalize(finishFastResult(r, resHeaders, event.res)),`,
-        `          (err) => { useNitroApp().captureError(err, { event }); return formatFastError(err, resHeaders) },`,
+        `          (err) => { useNitroApp().captureError(err, { event }); return finalize(formatFastError(err, resHeaders)) },`,
         `        )`,
         `      }`,
         `      return finalize(finishFastResult(result, resHeaders, event.res))`,
         `    } catch (err) {`,
         `      useNitroApp().captureError(err, { event })`,
-        `      return formatFastError(err, resHeaders)`,
+        `      return finalize(formatFastError(err, resHeaders))`,
         `    }`,
         `  }`,
+        `}`,
+        `function fastResultToWebResponse(fast) {`,
+        `  if (fast.kind === 'web') return fast.response`,
+        `  const h = new Headers()`,
+        `  if (fast.headers) {`,
+        `    for (const line of fast.headers.split('\\r\\n')) {`,
+        `      const c = line.indexOf(':')`,
+        `      if (c > 0) h.append(line.slice(0, c).trim(), line.slice(c + 1).trim())`,
+        `    }`,
+        `  }`,
+        `  return new Response(fast.body === '' ? null : fast.body, { status: fast.status, headers: h })`,
         `}`,
         `export async function runWithMiddlewares(baseFetch, request, context) {`,
         `  await initBloodRuntime()`,
         `  const nitroHooks = useNitroApp().hooks`,
-        `  const resHeaders = new Headers()`,
+        `  const resHeaders = new FastHeaders()`,
         `  const event = {`,
         `    req: request,`,
         `    url: new URL(request.url),`,
         `    res: { headers: resHeaders, status: undefined, statusText: undefined },`,
         `    context: context ? { ...context } : {},`,
         `  }`,
-        `  if (nitroHooks._hooks?.request?.length) await nitroHooks.callHook('request', event)`,
-        `  for (const mw of middlewares) {`,
-        `    const out = await mw(event)`,
-        `    if (out instanceof Response) return out`,
-        `    if (out !== undefined) {`,
-        `      const body = typeof out === 'string' ? out : JSON.stringify(out)`,
-        `      if (typeof out !== 'string' && !resHeaders.has('content-type')) {`,
-        `        resHeaders.set('content-type', 'application/json;charset=UTF-8')`,
+        `  try {`,
+        `    if (nitroHooks._hooks?.request?.length) await nitroHooks.callHook('request', event)`,
+        `    for (const mw of middlewares) {`,
+        `      const out = await mw(event)`,
+        `      if (out !== undefined) {`,
+        `        const fast = await finishFastResult(out, resHeaders, event.res)`,
+        `        const webRes = fastResultToWebResponse(fast)`,
+        `        if (nitroHooks._hooks?.afterResponse?.length) Promise.resolve(nitroHooks.callHook('afterResponse', event, webRes)).catch(() => {})`,
+        `        return webRes`,
         `      }`,
-        `      return new Response(body, { status: event.res.status || 200, headers: resHeaders })`,
         `    }`,
+        `  } catch (err) {`,
+        `    useNitroApp().captureError(err, { event })`,
+        `    const webErr = fastResultToWebResponse(formatFastError(err, resHeaders))`,
+        `    if (nitroHooks._hooks?.afterResponse?.length) Promise.resolve(nitroHooks.callHook('afterResponse', event, webErr)).catch(() => {})`,
+        `    return webErr`,
         `  }`,
         `  const response = await baseFetch(request, event.context)`,
         `  let hasAny = false`,
@@ -743,18 +938,25 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
     },
     transform(code: string, id: string) {
       if (!id.includes('server-handler.mjs')) return
-      if (!code.includes('export const fetch = createFetchHandler(')) return
-      const replaced = code
-        .replace(
-          'const renderer = createNuxtRenderer(createRendererOptions(',
+      const anchor1 = 'const renderer = createNuxtRenderer(createRendererOptions('
+      const anchor2 = 'export const fetch = createFetchHandler('
+      const anchor3 = 'export default { fetch }'
+      if (!code.includes(anchor2) || !code.includes(anchor3)) {
+        throw new Error(
+          `[bloodlet] Incompatible @nuxt/vite-server server-handler.mjs layout (${id}): expected "${anchor2}" and "${anchor3}".`,
+        )
+      }
+      let replaced = code
+      if (replaced.includes(anchor1)) {
+        replaced = replaced.replace(
+          anchor1,
           'const _bloodWrapRendererOpts = (opts) => { try { _bloodBridgeHooks(opts?.hooks?.()) } catch {}; return opts }\nconst renderer = createNuxtRenderer(_bloodWrapRendererOpts(createRendererOptions(',
         )
+      }
+      replaced = replaced
+        .replace(anchor2, 'const _bloodBaseFetch = createFetchHandler(')
         .replace(
-          'export const fetch = createFetchHandler(',
-          'const _bloodBaseFetch = createFetchHandler(',
-        )
-        .replace(
-          'export default { fetch }',
+          anchor3,
           [
             'export const fetch = (request, context) => _bloodRunMw(_bloodBaseFetch, request, context)',
             'fetch.__bloodDispatch = _bloodCreateFast(findServerHandler)',
@@ -764,15 +966,17 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
             'export default { fetch }',
           ].join('\n'),
         )
-      // Balance the added closing paren on createRendererOptions(...)
       const balanced = replaced.replace(
         /(_bloodWrapRendererOpts\(createRendererOptions\([^\n]+)\)\n/,
         '$1))\n',
       )
-      return [
-        `import { runWithMiddlewares as _bloodRunMw, createBloodFastDispatch as _bloodCreateFast, createBloodWsResolver as _bloodCreateWs, initBloodRuntime as _bloodInit, shutdownBloodRuntime as _bloodShutdown, bridgeBloodServerHooks as _bloodBridgeHooks } from ${JSON.stringify(VIRTUAL_RUNTIME_ID)}`,
-        balanced,
-      ].join('\n')
+      return {
+        code: [
+          `import { runWithMiddlewares as _bloodRunMw, createBloodFastDispatch as _bloodCreateFast, createBloodWsResolver as _bloodCreateWs, initBloodRuntime as _bloodInit, shutdownBloodRuntime as _bloodShutdown, bridgeBloodServerHooks as _bloodBridgeHooks } from ${JSON.stringify(VIRTUAL_RUNTIME_ID)}`,
+          balanced,
+        ].join('\n'),
+        map: null,
+      }
     },
   } as any)
 
@@ -795,20 +999,19 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
     await mkdir(bloodDir, { recursive: true })
     await mkdir(serverOutDir, { recursive: true })
     await Promise.all([
-      writeFile(workerEntry, buildWorkerScript(), 'utf8'),
+      writeFile(workerEntry, buildWorkerScript(nuxt.options.app.baseURL || '/'), 'utf8'),
       writeFile(startEntry, buildStandaloneStartScript(), 'utf8'),
     ])
     await chmod(startEntry, 0o755)
 
     const [rawPublicFiles, allServerFiles] = await Promise.all([
       listRelativeFiles(publicDir),
-      listRelativeFiles(serverDir),
+      listRelativeFiles(primaryServerDir),
     ])
 
     const publicFiles = rawPublicFiles.filter((f) => !f.endsWith('.br'))
     await precompressPublicBrotli(publicDir, publicFiles)
 
-    let bloodBinary: string | null = null
     if (nativeBloodRoutes.length > 0) {
       await compileNativeBloodBinary({
         bloodPkgDir: BLOOD_PKG_DIR,
@@ -817,7 +1020,6 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
         routes: nativeBloodRoutes,
       })
       await chmod(bundledBinary, 0o755)
-      bloodBinary = bundledBinary
     } else {
       const configuredBin = process.env.BLOODLET_SERVER_BIN || process.env.BLOOD_SERVER_BIN
       const sourceBin =
@@ -826,25 +1028,28 @@ export async function bundle(nuxt: Nuxt): Promise<void> {
           : existsSync(DEFAULT_BLOOD_BIN)
             ? DEFAULT_BLOOD_BIN
             : null
-      if (sourceBin) {
-        await copyFile(sourceBin, bundledBinary)
-        await chmod(bundledBinary, 0o755)
-        bloodBinary = bundledBinary
+      if (!sourceBin) {
+        throw new Error(
+          `[bloodlet] Native bloodlet binary not found (checked BLOODLET_SERVER_BIN and ${DEFAULT_BLOOD_BIN}). ` +
+            `Build it with \`pnpm build:blood\` or set \`BLOODLET_SERVER_BIN\`.`,
+        )
       }
+      await copyFile(sourceBin, bundledBinary)
+      await chmod(bundledBinary, 0o755)
     }
 
+    // Relocatable manifest: all paths are relative to `<outputDir>/blood/manifest.json`!
     const manifest = {
       schemaVersion: 2,
       engine: 'bloodlet',
       baseURL: nuxt.options.app.baseURL || '/',
       ssr: nuxt.options.ssr !== false,
-      outputDir,
-      publicDir,
-      ssrEntry: resolve(serverOutDir, 'index.mjs'),
-      workerEntry,
-      startEntry,
-      nodeBin: process.execPath,
-      bloodBinary,
+      publicDir: '../public',
+      ssrEntry: '../server/index.mjs',
+      workerEntry: '../server/worker.mjs',
+      startEntry: '../server/start.mjs',
+      bloodBinary: '../server/bloodlet',
+      nodeBin: 'node',
       routeRules: nuxt.options.routeRules || {},
       publicFiles,
       nativeRoutes: nativeBloodRoutes.map((r) => ({

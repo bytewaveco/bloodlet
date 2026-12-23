@@ -17,13 +17,13 @@ function rawGet(path: string, headers: Record<string, string> = {}): Promise<{
   headers: http.IncomingHttpHeaders
   body: Buffer
 }> {
-  const url = new URL(path, BASE_URL)
+  const base = new URL(BASE_URL)
   return new Promise((resolve, reject) => {
     const r = http.request(
       {
-        host: url.hostname,
-        port: Number(url.port || 80),
-        path: url.pathname + url.search,
+        host: base.hostname,
+        port: Number(base.port || 80),
+        path,
         method: 'GET',
         headers,
       },
@@ -527,6 +527,168 @@ describe(`Nuxt 5 Server Conformance [${BUILDER}]`, () => {
       expect(body).toContain('bloodlet_native_hits_total')
       expect(body).toContain('bloodlet_worker_restarts_total')
       expect(body).toContain('bloodlet_workers 1')
+    })
+  })
+
+  describe('14. Adversarial Security & Edge-Case Hardening', () => {
+    it('blocks HTTP response splitting (CRLF injection in headers)', async () => {
+      const res = await req('/api/error-test?kind=crlf')
+      expect(res.status).toBe(500)
+      expect(res.headers.get('set-cookie') || '').not.toContain('pwned=1')
+    })
+
+    it('rejects dot-segment path traversal (/api/items/..) with 400', async () => {
+      const r1 = await rawGet('/api/items/..')
+      expect(r1.status).toBe(400)
+      if (BUILDER === 'blood') {
+        const r2 = await rawGet('/api/items/%2e%2e')
+        expect(r2.status).toBe(400)
+      }
+    })
+
+    it('returns Uint8Array, ArrayBuffer, and Blob binary responses intact', async () => {
+      for (const kind of ['uint8', 'arraybuffer', 'blob']) {
+        const res = await req(`/api/binary-test?kind=${kind}`)
+        expect(res.status).toBe(200)
+        const text = Buffer.from(await res.arrayBuffer()).toString('utf8')
+        expect(text).toBe('BLOOD')
+      }
+    })
+
+    it('masks unexpected 500 error details and preserves explicit 401 error headers', async () => {
+      const leakRes = await req('/api/error-test?kind=leak')
+      expect(leakRes.status).toBe(500)
+      const leakBody = await leakRes.text()
+      expect(leakBody).not.toContain('hunter2')
+
+      const authRes = await req('/api/error-test?kind=auth')
+      expect(authRes.status).toBe(401)
+      expect(authRes.headers.get('www-authenticate')).toBe('Bearer realm="gym"')
+
+      const asyncErrRes = await req('/api/error-test?kind=async-err')
+      expect(asyncErrRes.status).toBe(404)
+    })
+
+    it('supports useSession().update() with Set-Cookie', async () => {
+      const res = await req('/api/session-test', { method: 'POST' })
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ user: 'alice' })
+      expect(res.headers.get('set-cookie') || '').toContain('gym_sess=')
+    })
+
+    it('isolates anonymous cached functions, Unicode keys, and Set-Cookie SWR responses', async () => {
+      const u1 = await (await req('/api/cache-iso?which=user&id=1')).json()
+      const p1 = await (await req('/api/cache-iso?which=post&id=1')).json()
+      expect(u1.kind).toBe('user')
+      expect(p1.kind).toBe('post')
+
+      const c1 = await (await req('/api/cache-iso?which=user&id=%E6%9D%8E')).json()
+      const c2 = await (await req('/api/cache-iso?which=user&id=%E5%BC%A0')).json()
+      expect(c1.id).toBe('李')
+      expect(c2.id).toBe('张')
+      expect(c1.rand).not.toBe(c2.rand)
+
+      // SWR route returning Set-Cookie must NOT replay request 1's session cookie to request 2!
+      const r1 = await req('/api/swr-cookie')
+      expect(r1.status).toBe(200)
+      const j1 = await r1.json()
+      expect(j1.id).toMatch(/^secret-\d+$/)
+
+      const r2 = await req('/api/swr-cookie')
+      expect(r2.status).toBe(200)
+      expect(r2.headers.get('set-cookie') || '').not.toContain(`sid=${j1.id}`)
+    })
+
+    it('proxies gzipped upstream responses cleanly without double-encoding errors', async () => {
+      const res = await req('/proxy/gzip', {
+        headers: { 'accept-encoding': 'gzip' },
+      })
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ gzipped: true, ok: true })
+    })
+
+    it('enforces WebSocket upgrade() rejection and survives sync throws in message hooks', async () => {
+      // 1. Missing token -> upgrade() rejects with 401
+      const rejected = await new Promise<boolean>((resolve) => {
+        const ws = new WebSocket(BASE_URL.replace(/^http:/, 'ws:') + '/ws/guarded')
+        const t = setTimeout(() => { ws.close(); resolve(false) }, 3000)
+        ws.addEventListener('open', () => { clearTimeout(t); ws.close(); resolve(false) })
+        ws.addEventListener('error', () => { clearTimeout(t); resolve(true) })
+        ws.addEventListener('close', () => { clearTimeout(t); resolve(true) })
+      })
+      expect(rejected).toBe(true)
+
+      // 2. Valid token -> sending invalid JSON must NOT crash the worker!
+      const reply = await new Promise<string>((resolve, reject) => {
+        const ws = new WebSocket(BASE_URL.replace(/^http:/, 'ws:') + '/ws/guarded?token=ok')
+        const t = setTimeout(() => { ws.close(); reject(new Error('ws timeout')) }, 4000)
+        ws.addEventListener('open', () => {
+          ws.send('not-valid-json')
+          setTimeout(() => {
+            if (ws.readyState === WebSocket.OPEN) ws.send('{"ok":1}')
+          }, 120)
+        })
+        ws.addEventListener('message', (ev) => {
+          const text = String(ev.data)
+          if (text.startsWith('{')) {
+            clearTimeout(t)
+            ws.close()
+            resolve(text)
+          }
+        })
+        ws.addEventListener('error', (err) => { clearTimeout(t); reject(err) })
+      })
+      expect(JSON.parse(reply)).toEqual({ echoed: { ok: 1 } })
+    })
+
+    it('cancels streaming ReadableStream on client disconnect (SSE)', async () => {
+      const before = await (await req('/api/sse-cancel?status=1')).json()
+      const ac = new AbortController()
+      const res = await fetch(`${BASE_URL}/api/sse-cancel`, { signal: ac.signal })
+      expect(res.status).toBe(200)
+      const reader = res.body!.getReader()
+      const first = await reader.read()
+      expect(Buffer.from(first.value!).toString('utf8')).toContain('data: start')
+      ac.abort()
+      await reader.cancel().catch(() => {})
+
+      let afterCount = before.cancelCount
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 50))
+        const after = await (await req('/api/sse-cancel?status=1')).json()
+        afterCount = after.cancelCount
+        if (afterCount > before.cancelCount) break
+      }
+      expect(afterCount).toBeGreaterThan(before.cancelCount)
+    })
+
+    it('preserves real Host header in event.url and rejects unsupported TRACE method', async () => {
+      const res = await req('/api/proxy-check', {
+        headers: { 'x-forwarded-for': '203.0.113.9' },
+      })
+      expect(res.status).toBe(200)
+      const json = await res.json()
+      expect(json.host).toContain('127.0.0.1:')
+      if (BUILDER === 'blood') {
+        // Default BLOODLET_TRUST_PROXY=0 strips untrusted X-Forwarded-For!
+        expect(json.xff).toBeNull()
+      }
+
+      if (BUILDER === 'blood') {
+        const traceStatus = await new Promise<number>((resolve, reject) => {
+          const url = new URL('/api/ping', BASE_URL)
+          const r = http.request(
+            { host: url.hostname, port: Number(url.port), path: '/api/ping', method: 'TRACE' },
+            (resp) => {
+              resp.resume()
+              resp.on('end', () => resolve(resp.statusCode ?? 0))
+            },
+          )
+          r.on('error', reject)
+          r.end()
+        })
+        expect(traceStatus).toBe(405)
+      }
     })
   })
 })

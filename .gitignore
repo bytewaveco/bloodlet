@@ -5,6 +5,7 @@ node_modules/
 .data/
 results/
 *.sock
+packages/bloodlet/dist/
 packages/bloodlet/blood/bloodlet
 packages/bloodlet/blood/.blood/
 apps/fixture/public/large-asset.bin

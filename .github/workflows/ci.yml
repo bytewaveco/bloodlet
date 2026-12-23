@@ -23,6 +23,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build bloodlet TypeScript package
+        run: pnpm build:pkg
+
+      - name: Verify bloodlet npm pack contents
+        run: cd packages/bloodlet && pnpm pack --dry-run
+
       - name: Run Nuxt 5 conformance baseline (Nitro)
         run: GYM_BUILDERS=nitro pnpm gym
 

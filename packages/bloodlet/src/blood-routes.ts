@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 
 export interface NativeBloodRoute {
@@ -73,6 +73,58 @@ function bloodFileToRoute(relPath: string, prefix: string): { pattern: string; m
   return { pattern, method }
 }
 
+function segmentRank(seg: string): number {
+  if (seg.startsWith('**')) return 0
+  if (seg.startsWith(':')) return 1
+  return 2
+}
+
+/**
+ * Compare two route patterns by true segment specificity:
+ * static > :param > ** wildcard, then deeper segment counts first.
+ */
+export function compareRouteSpecificity(a: string, b: string): number {
+  const aSegs = a.split('/').filter(Boolean)
+  const bSegs = b.split('/').filter(Boolean)
+  const minLen = Math.min(aSegs.length, bSegs.length)
+  for (let i = 0; i < minLen; i++) {
+    const diff = segmentRank(bSegs[i]) - segmentRank(aSegs[i])
+    if (diff !== 0) return diff
+  }
+  if (bSegs.length !== aSegs.length) return bSegs.length - aSegs.length
+  return b.length - a.length
+}
+
+function patternOverlapsWildcard(wildPattern: string, otherPattern: string): boolean {
+  const wSegs = wildPattern.split('/').filter(Boolean)
+  const oSegs = otherPattern.split('/').filter(Boolean)
+  for (let i = 0; i < wSegs.length; i++) {
+    if (wSegs[i].startsWith('**')) return true
+    if (i >= oSegs.length) return false
+    if (!wSegs[i].startsWith(':') && wSegs[i] !== oSegs[i]) return false
+  }
+  return wSegs.length === oSegs.length
+}
+
+export function assertNoNativeShadowing(
+  nativeRoutes: NativeBloodRoute[],
+  tsRoutes: Array<{ route: string; method?: string }>,
+): void {
+  for (const nr of nativeRoutes) {
+    const isWild = nr.pattern.includes('*') || nr.pattern.includes(':')
+    if (!isWild) continue
+    for (const tr of tsRoutes) {
+      if (nr.method && tr.method && nr.method !== tr.method) continue
+      if (patternOverlapsWildcard(nr.pattern, tr.route) && compareRouteSpecificity(tr.route, nr.pattern) < 0) {
+        throw new Error(
+          `[bloodlet] Native .blood route "${nr.pattern}" (${nr.file}) would shadow more specific TypeScript route "${tr.route}". ` +
+            `Narrow the .blood route pattern or move "${tr.route}" to .blood.`,
+        )
+      }
+    }
+  }
+}
+
 export async function scanNativeBloodRoutes(serverDir: string): Promise<NativeBloodRoute[]> {
   const apiDir = resolve(serverDir, 'api')
   const routesDir = resolve(serverDir, 'routes')
@@ -91,26 +143,61 @@ export async function scanNativeBloodRoutes(serverDir: string): Promise<NativeBl
     routes.push({ file: resolve(routesDir, rel.slice(1)), pattern, method })
   }
 
-  // Sort static routes before dynamic `:param` / `**` routes for deterministic matching
-  routes.sort((a, b) => {
-    const aDyn = a.pattern.includes(':') || a.pattern.includes('*') ? 1 : 0
-    const bDyn = b.pattern.includes(':') || b.pattern.includes('*') ? 1 : 0
-    if (aDyn !== bDyn) return aDyn - bDyn
-    return b.pattern.length - a.pattern.length
-  })
-
+  routes.sort((a, b) => compareRouteSpecificity(a.pattern, b.pattern))
   return routes
 }
 
+function escapeBloodStr(s: string): string {
+  return JSON.stringify(s).replace(/\$\{/g, '\\${')
+}
+
 function rewriteRouteSource(rawSource: string, index: number, filePath: string): string {
+  // Strip optional namespace header
   const stripped = rawSource.replace(/^\s*namespace\s+[A-Za-z0-9_.]+\s*\n/m, '')
-  const fnRe = /\b(?:pub\s+|priv\s+)?fn\s+handle\s*\(/
-  if (!fnRe.test(stripped)) {
+
+  // Find `fn handle(` only outside `//` line comments
+  const lines = stripped.split('\n')
+  let foundHandle = false
+  const helperNames: string[] = []
+
+  for (const line of lines) {
+    const codePart = line.replace(/\/\/.*$/, '')
+    const helperMatch = codePart.match(/^\s*(?:pub\s+|priv\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/)
+    if (helperMatch) {
+      if (helperMatch[1] === 'handle') {
+        foundHandle = true
+      } else {
+        helperNames.push(helperMatch[1])
+      }
+    }
+  }
+
+  if (!foundHandle) {
     throw new Error(
       `[bloodlet] Native route ${filePath} must define \`pub fn handle(req: NativeRequest) -> NativeResponse\``,
     )
   }
-  return stripped.replace(fnRe, `priv fn bloodlet_native_route_${index}(`)
+
+  // Rewrite `handle` and isolate any file-local helper functions with `_r${index}_` prefix
+  const rewrittenLines = lines.map((line) => {
+    const commentIdx = line.indexOf('//')
+    let code = commentIdx === -1 ? line : line.slice(0, commentIdx)
+    const comment = commentIdx === -1 ? '' : line.slice(commentIdx)
+
+    code = code.replace(
+      /^(\s*)(?:pub\s+|priv\s+)?fn\s+handle\s*\(/,
+      `$1priv fn bloodlet_native_route_${index}(`,
+    )
+    for (const h of helperNames) {
+      code = code.replace(
+        new RegExp(`\\b${h}\\b`, 'g'),
+        `bloodlet_r${index}_${h}`,
+      )
+    }
+    return code + comment
+  })
+
+  return rewrittenLines.join('\n')
 }
 
 export async function generateNativeRoutesSource(routes: NativeBloodRoute[]): Promise<string> {
@@ -141,7 +228,7 @@ export async function generateNativeRoutesSource(routes: NativeBloodRoute[]): Pr
       [
         `    if ${methodCond} {`,
         `        let params: Map<str, str> = Map.new()`,
-        `        if match_native_route(${JSON.stringify(r.pattern)}, path, mut params) {`,
+        `        if match_native_route(${escapeBloodStr(r.pattern)}, path, mut params) {`,
         `            return Option.Some(bloodlet_native_route_${i}(make_native_request(method, path, query, move params, raw_headers, body)))`,
         `        }`,
         `    }`,
@@ -230,27 +317,25 @@ export async function compileNativeBloodBinary(options: {
   }
 }
 
-export async function emitNativeRouteTypes(buildDir: string, routes: NativeBloodRoute[]): Promise<void> {
+export async function emitNativeRouteTypes(buildDir: string, routes: NativeBloodRoute[]): Promise<string> {
   const outPath = resolve(buildDir, 'types/bloodlet-routes.d.ts')
   await mkdir(dirname(outPath), { recursive: true })
 
   if (routes.length === 0) {
     await writeIfChanged(outPath, '// No native .blood routes configured.\nexport {}\n')
-    return
+    return outPath
   }
 
   const byRoute = new Map<string, Set<string>>()
   for (const r of routes) {
-    // Convert :param / **:rest to Nitro/Nuxt typed route syntax
-    const typedPath = r.pattern
-    if (!byRoute.has(typedPath)) byRoute.set(typedPath, new Set())
-    byRoute.get(typedPath)!.add(r.method || 'default')
+    if (!byRoute.has(r.pattern)) byRoute.set(r.pattern, new Set())
+    byRoute.get(r.pattern)!.add(r.method || 'default')
   }
 
   const lines: string[] = [
     '// Auto-generated by bloodlet for native .blood endpoints.',
-    "declare module 'nitropack/types' {",
-    '  interface InternalApi {',
+    "declare module 'nuxt/server' {",
+    '  interface ServerRoutes {',
   ]
   for (const [pattern, methods] of byRoute.entries()) {
     lines.push(`    ${JSON.stringify(pattern)}: {`)
@@ -265,4 +350,5 @@ export async function emitNativeRouteTypes(buildDir: string, routes: NativeBlood
   lines.push('')
 
   await writeIfChanged(outPath, lines.join('\n'))
+  return outPath
 }

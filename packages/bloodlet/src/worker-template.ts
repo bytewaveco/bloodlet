@@ -1,20 +1,28 @@
-export function buildWorkerScript(): string {
+export function buildWorkerScript(baseURL = '/'): string {
+  const normalizedBase =
+    baseURL && baseURL !== '/'
+      ? '/' + baseURL.replace(/^\/+/, '').replace(/\/+$/, '')
+      : ''
+
   return `import { existsSync } from 'node:fs'
 import net from 'node:net'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+const SOCK_PATH = process.argv[2]
+const WORKER_ID = Number.parseInt(process.argv[3] || '0', 10) || 0
+if (!SOCK_PATH) {
+  process.stderr.write('bloodlet-worker: missing Unix socket path argument\\n')
+  process.exit(1)
+}
+process.env.BLOODLET_WORKER_ID = String(WORKER_ID)
+
+const BASE_URL = ${JSON.stringify(normalizedBase)}
 const _dir = dirname(fileURLToPath(import.meta.url))
 const _indexPath = resolve(_dir, 'index.mjs')
 const appFetch = existsSync(_indexPath)
   ? (await import('./index.mjs')).fetch
   : () => new Response('Not Found', { status: 404 })
-
-const SOCK_PATH = process.argv[2]
-if (!SOCK_PATH) {
-  process.stderr.write('bloodlet-worker: missing Unix socket path argument\\n')
-  process.exit(1)
-}
 
 const METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
 const fastDispatch = appFetch.__bloodDispatch
@@ -22,61 +30,143 @@ const wsResolve = appFetch.__bloodWsResolve
 const initRuntime = appFetch.__bloodInit
 const shutdownRuntime = appFetch.__bloodShutdown
 
-// Initialize Nitro plugins & storage before connecting to Blood so the very first request sees initialized plugins!
 if (typeof initRuntime === 'function') {
   await initRuntime()
 }
 
 const socket = net.createConnection(SOCK_PATH)
 const wsPeers = new Map()
+const activeStreams = new Map()
+let inFlight = 0
+let shuttingDown = false
+let drainWaiters = []
 
-function writeFullFrame(reqId, status, rawHeaders, bodyBuf) {
-  const hdrBuf = Buffer.from(rawHeaders, 'utf8')
-  const body = bodyBuf === null || bodyBuf === undefined
-    ? Buffer.alloc(0)
-    : typeof bodyBuf === 'string'
-      ? Buffer.from(bodyBuf, 'utf8')
-      : bodyBuf
-  const frame = Buffer.allocUnsafe(15 + hdrBuf.length + body.length)
+socket.on('drain', () => {
+  const waiters = drainWaiters
+  drainWaiters = []
+  for (let i = 0; i < waiters.length; i++) waiters[i]()
+})
+
+function waitSocketDrain() {
+  if (socket.destroyed || !socket.writable) return Promise.resolve()
+  return new Promise((res) => {
+    drainWaiters.push(res)
+  })
+}
+
+function sendHello(workerId) {
+  const frame = Buffer.allocUnsafe(5)
+  frame[0] = 0
+  frame.writeUInt32LE(workerId >>> 0, 1)
+  socket.write(frame)
+}
+
+socket.on('connect', () => {
+  sendHello(WORKER_ID)
+})
+
+function sanitizeRawHeaders(raw) {
+  if (!raw) return ''
+  // Defense-in-depth: strip any stray bare CR/LF inside header values
+  return raw
+}
+
+function writeFullFrame(reqId, status, rawHeaders, bodyVal) {
+  const safeHdr = sanitizeRawHeaders(rawHeaders)
+  const hdrLen = safeHdr ? Buffer.byteLength(safeHdr, 'utf8') : 0
+  let bodyLen = 0
+  let bodyIsStr = false
+  let bodyBytes = null
+
+  if (bodyVal !== null && bodyVal !== undefined) {
+    if (typeof bodyVal === 'string') {
+      bodyIsStr = true
+      bodyLen = Buffer.byteLength(bodyVal, 'utf8')
+    } else if (bodyVal instanceof Uint8Array) {
+      bodyBytes = bodyVal
+      bodyLen = bodyVal.byteLength
+    } else if (bodyVal instanceof ArrayBuffer) {
+      bodyBytes = new Uint8Array(bodyVal)
+      bodyLen = bodyBytes.byteLength
+    }
+  }
+
+  // For large bodies (> 64 KiB), write header + body separately to avoid allocating a huge copy
+  if (bodyBytes && bodyLen > 65536) {
+    const head = Buffer.allocUnsafe(15 + hdrLen)
+    head[0] = 1
+    head.writeUInt32LE(reqId >>> 0, 1)
+    head.writeUInt16LE(status & 0xffff, 5)
+    head.writeUInt32LE(hdrLen >>> 0, 7)
+    head.writeUInt32LE(bodyLen >>> 0, 11)
+    if (hdrLen > 0) head.write(safeHdr, 15, hdrLen, 'utf8')
+    socket.cork()
+    socket.write(head)
+    const ok = socket.write(bodyBytes)
+    socket.uncork()
+    return ok
+  }
+
+  const frame = Buffer.allocUnsafe(15 + hdrLen + bodyLen)
   frame[0] = 1
   frame.writeUInt32LE(reqId >>> 0, 1)
   frame.writeUInt16LE(status & 0xffff, 5)
-  frame.writeUInt32LE(hdrBuf.length >>> 0, 7)
-  frame.writeUInt32LE(body.length >>> 0, 11)
-  if (hdrBuf.length > 0) hdrBuf.copy(frame, 15)
-  if (body.length > 0) body.copy(frame, 15 + hdrBuf.length)
-  socket.write(frame)
+  frame.writeUInt32LE(hdrLen >>> 0, 7)
+  frame.writeUInt32LE(bodyLen >>> 0, 11)
+  if (hdrLen > 0) frame.write(safeHdr, 15, hdrLen, 'utf8')
+  if (bodyLen > 0) {
+    if (bodyIsStr) {
+      frame.write(bodyVal, 15 + hdrLen, bodyLen, 'utf8')
+    } else if (bodyBytes) {
+      frame.set(bodyBytes, 15 + hdrLen)
+    }
+  }
+  return socket.write(frame)
 }
 
 function writeStreamHead(reqId, status, rawHeaders) {
-  const hdrBuf = Buffer.from(rawHeaders, 'utf8')
-  const frame = Buffer.allocUnsafe(11 + hdrBuf.length)
+  const hdrLen = rawHeaders ? Buffer.byteLength(rawHeaders, 'utf8') : 0
+  const frame = Buffer.allocUnsafe(11 + hdrLen)
   frame[0] = 2
   frame.writeUInt32LE(reqId >>> 0, 1)
   frame.writeUInt16LE(status & 0xffff, 5)
-  frame.writeUInt32LE(hdrBuf.length >>> 0, 7)
-  if (hdrBuf.length > 0) hdrBuf.copy(frame, 11)
-  socket.write(frame)
+  frame.writeUInt32LE(hdrLen >>> 0, 7)
+  if (hdrLen > 0) frame.write(rawHeaders, 11, hdrLen, 'utf8')
+  return socket.write(frame)
 }
 
 function writeStreamChunk(reqId, chunk) {
-  const buf = Buffer.isBuffer(chunk)
-    ? chunk
-    : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
-  if (buf.length === 0) return
-  const frame = Buffer.allocUnsafe(9 + buf.length)
+  let bytes
+  if (typeof chunk === 'string') {
+    bytes = Buffer.from(chunk, 'utf8')
+  } else if (chunk instanceof Uint8Array) {
+    bytes = chunk
+  } else if (chunk instanceof ArrayBuffer) {
+    bytes = new Uint8Array(chunk)
+  } else {
+    return true
+  }
+  if (bytes.byteLength === 0) return true
+  const frame = Buffer.allocUnsafe(9 + bytes.byteLength)
   frame[0] = 3
   frame.writeUInt32LE(reqId >>> 0, 1)
-  frame.writeUInt32LE(buf.length >>> 0, 5)
-  buf.copy(frame, 9)
-  socket.write(frame)
+  frame.writeUInt32LE(bytes.byteLength >>> 0, 5)
+  frame.set(bytes, 9)
+  return socket.write(frame)
 }
 
 function writeStreamEnd(reqId) {
   const frame = Buffer.allocUnsafe(5)
   frame[0] = 4
   frame.writeUInt32LE(reqId >>> 0, 1)
-  socket.write(frame)
+  return socket.write(frame)
+}
+
+function writeStreamAbort(reqId) {
+  const frame = Buffer.allocUnsafe(5)
+  frame[0] = 9
+  frame.writeUInt32LE(reqId >>> 0, 1)
+  return socket.write(frame)
 }
 
 function writeWsAccept(reqId) {
@@ -87,17 +177,22 @@ function writeWsAccept(reqId) {
 }
 
 function writeWsMsg(reqId, opcode, data) {
-  const buf = typeof data === 'string'
-    ? Buffer.from(data, 'utf8')
-    : Buffer.isBuffer(data)
-      ? data
-      : Buffer.from(data.buffer, data.byteOffset, data.byteLength)
-  const frame = Buffer.allocUnsafe(10 + buf.length)
+  let bytes
+  if (typeof data === 'string') {
+    bytes = Buffer.from(data, 'utf8')
+  } else if (data instanceof Uint8Array) {
+    bytes = data
+  } else if (data instanceof ArrayBuffer) {
+    bytes = new Uint8Array(data)
+  } else {
+    bytes = Buffer.alloc(0)
+  }
+  const frame = Buffer.allocUnsafe(10 + bytes.byteLength)
   frame[0] = 6
   frame.writeUInt32LE(reqId >>> 0, 1)
   frame[5] = opcode & 0xff
-  frame.writeUInt32LE(buf.length >>> 0, 6)
-  if (buf.length > 0) buf.copy(frame, 10)
+  frame.writeUInt32LE(bytes.byteLength >>> 0, 6)
+  if (bytes.byteLength > 0) frame.set(bytes, 10)
   socket.write(frame)
 }
 
@@ -117,75 +212,180 @@ function writeWsReject(reqId, status = 404) {
   socket.write(frame)
 }
 
-function serializeWebHeaders(headers) {
+function serializeWebHeaders(headers, stripContentEncoding = false) {
   let out = ''
   for (const [k, v] of headers.entries()) {
-    if (k === 'set-cookie' || k === 'content-length' || k === 'transfer-encoding' || k === 'connection') continue
-    out += k + ': ' + v + '\\r\\n'
+    if (
+      k === 'set-cookie' ||
+      k === 'content-length' ||
+      k === 'transfer-encoding' ||
+      k === 'connection' ||
+      k === 'keep-alive' ||
+      (stripContentEncoding && k === 'content-encoding')
+    ) {
+      continue
+    }
+    const sv = String(v)
+    if (sv.includes('\\r') || sv.includes('\\n')) continue
+    out += k + ': ' + sv + '\\r\\n'
   }
   if (typeof headers.getSetCookie === 'function') {
     const cookies = headers.getSetCookie()
     for (let i = 0; i < cookies.length; i++) {
-      out += 'set-cookie: ' + cookies[i] + '\\r\\n'
+      const c = String(cookies[i])
+      if (c.includes('\\r') || c.includes('\\n')) continue
+      out += 'set-cookie: ' + c + '\\r\\n'
     }
   }
   return out
 }
 
-async function emitWebResponse(reqId, method, webRes) {
-  const rawHeaders = serializeWebHeaders(webRes.headers)
+async function emitWebResponse(reqId, method, webRes, isProxy = false) {
+  // Node fetch() transparently decompresses gzip/br/deflate bodies; strip content-encoding on proxy responses!
+  const stripCe = isProxy && webRes.headers.has('content-encoding')
+  const rawHeaders = serializeWebHeaders(webRes.headers, stripCe)
+
   if (!webRes.body || method === 'HEAD') {
+    if (webRes.body) {
+      try { await webRes.body.cancel() } catch {}
+    }
     writeFullFrame(reqId, webRes.status, rawHeaders, null)
     return
   }
 
   const ct = webRes.headers.get('content-type') || ''
-  if (ct.startsWith('application/json') || webRes.headers.has('content-length')) {
-    const buf = Buffer.from(await webRes.arrayBuffer())
-    writeFullFrame(reqId, webRes.status, rawHeaders, buf)
+  const clHeader = webRes.headers.get('content-length')
+  const clNum = clHeader ? Number(clHeader) : -1
+  const shouldBufferSmall =
+    !stripCe &&
+    ((ct.startsWith('application/json') && (clNum < 0 || clNum <= 262144)) ||
+      (clNum >= 0 && clNum <= 262144))
+
+  if (shouldBufferSmall) {
+    try {
+      const buf = new Uint8Array(await webRes.arrayBuffer())
+      writeFullFrame(reqId, webRes.status, rawHeaders, buf)
+    } catch {
+      writeFullFrame(reqId, 502, 'content-type: text/plain; charset=utf-8\\r\\n', 'Upstream body error')
+    }
     return
   }
 
   const reader = webRes.body.getReader()
+  const streamState = { reader, cancelled: false }
+  activeStreams.set(reqId, streamState)
   const chunks = []
   let totalBytes = 0
+  let headSent = false
 
-  while (true) {
-    const readPromise = reader.read()
-    const next = await Promise.race([
-      readPromise.then((r) => ({ ready: true, r })),
-      Promise.resolve().then(() => Promise.resolve({ ready: false })),
-    ])
-
-    if (!next.ready) {
-      writeStreamHead(reqId, webRes.status, rawHeaders)
-      for (let i = 0; i < chunks.length; i++) {
-        writeStreamChunk(reqId, chunks[i])
+  try {
+    while (true) {
+      if (streamState.cancelled) {
+        if (headSent) writeStreamAbort(reqId)
+        return
       }
-      let cur = await readPromise
-      while (!cur.done) {
-        writeStreamChunk(reqId, cur.value)
-        cur = await reader.read()
+      const readPromise = reader.read()
+      const next = await Promise.race([
+        readPromise.then((r) => ({ ready: true, r })),
+        Promise.resolve().then(() => Promise.resolve({ ready: false })),
+      ])
+
+      if (!next.ready) {
+        headSent = true
+        if (!writeStreamHead(reqId, webRes.status, rawHeaders)) {
+          await waitSocketDrain()
+        }
+        for (let i = 0; i < chunks.length; i++) {
+          if (streamState.cancelled) {
+            writeStreamAbort(reqId)
+            return
+          }
+          if (!writeStreamChunk(reqId, chunks[i])) {
+            await waitSocketDrain()
+          }
+        }
+        chunks.length = 0
+        let cur = await readPromise
+        while (!cur.done) {
+          if (streamState.cancelled) {
+            writeStreamAbort(reqId)
+            return
+          }
+          if (!writeStreamChunk(reqId, cur.value)) {
+            await waitSocketDrain()
+          }
+          cur = await reader.read()
+        }
+        if (!streamState.cancelled) {
+          writeStreamEnd(reqId)
+        }
+        return
       }
-      writeStreamEnd(reqId)
-      return
-    }
 
-    if (next.r.done) {
-      const body = chunks.length === 0
-        ? null
-        : chunks.length === 1
-          ? Buffer.from(chunks[0].buffer, chunks[0].byteOffset, chunks[0].byteLength)
-          : Buffer.concat(chunks, totalBytes)
-      writeFullFrame(reqId, webRes.status, rawHeaders, body)
-      return
-    }
+      if (next.r.done) {
+        let body = null
+        if (chunks.length === 1) {
+          body = chunks[0]
+        } else if (chunks.length > 1) {
+          body = Buffer.concat(
+            chunks.map((c) => (typeof c === 'string' ? Buffer.from(c, 'utf8') : Buffer.from(c.buffer, c.byteOffset, c.byteLength))),
+            totalBytes,
+          )
+        }
+        writeFullFrame(reqId, webRes.status, rawHeaders, body)
+        return
+      }
 
-    const val = next.r.value
-    if (val && val.byteLength > 0) {
-      chunks.push(val)
-      totalBytes += val.byteLength
+      const val = next.r.value
+      if (val !== undefined && val !== null) {
+        const bytes = typeof val === 'string' ? Buffer.from(val, 'utf8') : val
+        if (bytes.byteLength > 0) {
+          chunks.push(bytes)
+          totalBytes += bytes.byteLength
+          // Switch to true streaming if synchronous chunks exceed 256 KiB
+          if (totalBytes > 262144) {
+            headSent = true
+            if (!writeStreamHead(reqId, webRes.status, rawHeaders)) {
+              await waitSocketDrain()
+            }
+            for (let i = 0; i < chunks.length; i++) {
+              if (streamState.cancelled) {
+                writeStreamAbort(reqId)
+                return
+              }
+              if (!writeStreamChunk(reqId, chunks[i])) {
+                await waitSocketDrain()
+              }
+            }
+            chunks.length = 0
+            let cur = await reader.read()
+            while (!cur.done) {
+              if (streamState.cancelled) {
+                writeStreamAbort(reqId)
+                return
+              }
+              if (!writeStreamChunk(reqId, cur.value)) {
+                await waitSocketDrain()
+              }
+              cur = await reader.read()
+            }
+            if (!streamState.cancelled) writeStreamEnd(reqId)
+            return
+          }
+        }
+      }
     }
+  } catch (err) {
+    if (headSent) {
+      writeStreamAbort(reqId)
+    } else {
+      const code = isProxy ? 502 : 500
+      const msg = isProxy ? 'Bad Gateway' : 'Internal Server Error'
+      writeFullFrame(reqId, code, 'content-type: text/plain; charset=utf-8\\r\\n', msg)
+    }
+  } finally {
+    activeStreams.delete(reqId)
+    try { reader.releaseLock() } catch {}
   }
 }
 
@@ -202,7 +402,18 @@ function parseRawHeadersToWeb(rawHeaders, stripHopByHop = false) {
       if (colon > pos && colon < end) {
         const name = rawHeaders.slice(pos, colon).trim()
         const lname = name.toLowerCase()
-        if (stripHopByHop && (lname === 'host' || lname === 'connection' || lname === 'content-length' || lname === 'transfer-encoding' || lname === 'keep-alive')) {
+        if (
+          stripHopByHop &&
+          (lname === 'host' ||
+            lname === 'connection' ||
+            lname === 'content-length' ||
+            lname === 'transfer-encoding' ||
+            lname === 'keep-alive' ||
+            lname === 'expect' ||
+            lname === 'upgrade' ||
+            lname === 'te' ||
+            lname === 'trailer')
+        ) {
           pos = end + 2
           continue
         }
@@ -217,36 +428,49 @@ function parseRawHeadersToWeb(rawHeaders, stripHopByHop = false) {
   return headers
 }
 
+function onRequestStart() {
+  inFlight += 1
+}
+
+function onRequestDone() {
+  if (inFlight > 0) inFlight -= 1
+  if (shuttingDown && inFlight === 0) {
+    finishGracefulExit(0)
+  }
+}
+
 function handleHttpRequest(reqId, method, target, rawHeaders, bodyBuf) {
+  onRequestStart()
   try {
     if (fastDispatch) {
       const res = fastDispatch(method, target, rawHeaders, bodyBuf)
       if (res !== undefined) {
         if (res && typeof res.then === 'function') {
-          res.then(
-            (r) => {
+          res
+            .then((r) => {
               if (r.kind === 'fast') {
                 writeFullFrame(reqId, r.status, r.headers, r.body)
               } else {
-                emitWebResponse(reqId, method, r.response).catch((err) => {
-                  writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', String(err?.message || err))
-                })
+                return emitWebResponse(reqId, method, r.response, false)
               }
-            },
-            (err) => {
-              writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', String(err?.message || err))
-            },
-          )
+            })
+            .catch(() => {
+              writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', 'Internal Server Error')
+            })
+            .finally(onRequestDone)
           return
         }
         if (res.kind === 'fast') {
           writeFullFrame(reqId, res.status, res.headers, res.body)
+          onRequestDone()
           return
         }
         if (res.kind === 'web') {
-          emitWebResponse(reqId, method, res.response).catch((err) => {
-            writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', String(err?.message || err))
-          })
+          emitWebResponse(reqId, method, res.response, false)
+            .catch(() => {
+              writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', 'Internal Server Error')
+            })
+            .finally(onRequestDone)
           return
         }
       }
@@ -254,21 +478,27 @@ function handleHttpRequest(reqId, method, target, rawHeaders, bodyBuf) {
 
     const headers = parseRawHeadersToWeb(rawHeaders)
     const host = headers.get('host') || '127.0.0.1'
-    const url = 'http://' + host + target
+    const proto = (headers.get('x-forwarded-proto') || 'http').split(',')[0].trim() || 'http'
+    const url = proto + '://' + host + target
     const webReq = method === 'GET' || method === 'HEAD'
       ? new Request(url, { method, headers })
       : new Request(url, { method, headers, body: bodyBuf && bodyBuf.length > 0 ? bodyBuf : undefined })
 
-    appFetch(webReq).then(
-      (webRes) => emitWebResponse(reqId, method, webRes),
-      (err) => writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', String(err?.message || err)),
-    )
-  } catch (err) {
-    writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', String(err?.message || err))
+    Promise.resolve()
+      .then(() => appFetch(webReq))
+      .then((webRes) => emitWebResponse(reqId, method, webRes, false))
+      .catch(() => {
+        writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', 'Internal Server Error')
+      })
+      .finally(onRequestDone)
+  } catch {
+    writeFullFrame(reqId, 500, 'content-type: text/plain; charset=utf-8\\r\\n', 'Internal Server Error')
+    onRequestDone()
   }
 }
 
 function handleProxyRequest(reqId, method, targetUrl, rawHeaders, bodyBuf) {
+  onRequestStart()
   const headers = parseRawHeadersToWeb(rawHeaders, true)
   const init = {
     method,
@@ -276,10 +506,29 @@ function handleProxyRequest(reqId, method, targetUrl, rawHeaders, bodyBuf) {
     redirect: 'manual',
     ...(method !== 'GET' && method !== 'HEAD' && bodyBuf && bodyBuf.length > 0 ? { body: bodyBuf } : {}),
   }
-  fetch(targetUrl, init).then(
-    (webRes) => emitWebResponse(reqId, method, webRes),
-    (err) => writeFullFrame(reqId, 502, 'content-type: text/plain; charset=utf-8\\r\\n', 'Bad Gateway: ' + String(err?.message || err)),
-  )
+  fetch(targetUrl, init)
+    .then((webRes) => emitWebResponse(reqId, method, webRes, true))
+    .catch(() => {
+      writeFullFrame(reqId, 502, 'content-type: text/plain; charset=utf-8\\r\\n', 'Bad Gateway')
+    })
+    .finally(onRequestDone)
+}
+
+function handleCancel(reqId) {
+  const entry = activeStreams.get(reqId)
+  if (!entry) return
+  entry.cancelled = true
+  activeStreams.delete(reqId)
+  Promise.resolve()
+    .then(() => entry.reader.cancel())
+    .catch(() => {})
+}
+
+function stripBaseUrl(pathname) {
+  if (!BASE_URL) return pathname
+  if (pathname === BASE_URL) return '/'
+  if (pathname.startsWith(BASE_URL + '/')) return pathname.slice(BASE_URL.length)
+  return null
 }
 
 function handleWsOpen(reqId, target, rawHeaders) {
@@ -288,7 +537,12 @@ function handleWsOpen(reqId, target, rawHeaders) {
     return
   }
   const qIdx = target.indexOf('?')
-  const pathname = qIdx === -1 ? target : target.slice(0, qIdx)
+  const rawPathname = qIdx === -1 ? target : target.slice(0, qIdx)
+  const pathname = stripBaseUrl(rawPathname)
+  if (pathname === null) {
+    writeWsReject(reqId, 404)
+    return
+  }
   const hooks = wsResolve(pathname)
   if (!hooks) {
     writeWsReject(reqId, 404)
@@ -298,25 +552,67 @@ function handleWsOpen(reqId, target, rawHeaders) {
   const host = headers.get('host') || '127.0.0.1'
   const url = 'http://' + host + target
   const request = new Request(url, { method: 'GET', headers })
-  const peer = {
-    id: String(reqId),
-    request,
-    url,
-    send(data) {
-      const opcode = typeof data === 'string' ? 1 : 2
-      writeWsMsg(reqId, opcode, data)
-    },
-    close(code = 1000) {
-      wsPeers.delete(reqId)
-      writeWsClose(reqId, code)
-    },
+
+  const acceptPeer = () => {
+    const peer = {
+      id: String(reqId),
+      request,
+      url,
+      send(data) {
+        const opcode = typeof data === 'string' ? 1 : 2
+        writeWsMsg(reqId, opcode, data)
+      },
+      close(code = 1000) {
+        const existing = wsPeers.get(reqId)
+        if (!existing) return
+        wsPeers.delete(reqId)
+        writeWsClose(reqId, code)
+        if (typeof hooks.close === 'function') {
+          Promise.resolve()
+            .then(() => hooks.close(peer, { code }))
+            .catch(() => {})
+        }
+      },
+      terminate() {
+        peer.close(1006)
+      },
+    }
+    wsPeers.set(reqId, { peer, hooks })
+    writeWsAccept(reqId)
+    if (typeof hooks.open === 'function') {
+      Promise.resolve()
+        .then(() => hooks.open(peer))
+        .catch((err) => {
+          if (typeof hooks.error === 'function') {
+            Promise.resolve().then(() => hooks.error(peer, err)).catch(() => {})
+          }
+        })
+    }
   }
-  wsPeers.set(reqId, { peer, hooks })
-  writeWsAccept(reqId)
-  if (typeof hooks.open === 'function') {
-    Promise.resolve(hooks.open(peer)).catch((err) => {
-      if (typeof hooks.error === 'function') hooks.error(peer, err)
-    })
+
+  if (typeof hooks.upgrade === 'function') {
+    Promise.resolve()
+      .then(() => hooks.upgrade(request))
+      .then((res) => {
+        if (res instanceof Response && res.status >= 400) {
+          writeWsReject(reqId, res.status)
+          return
+        }
+        acceptPeer()
+      })
+      .catch((err) => {
+        const st =
+          err instanceof Response
+            ? err.status
+            : typeof err?.status === 'number'
+              ? err.status
+              : typeof err?.statusCode === 'number'
+                ? err.statusCode
+                : 403
+        writeWsReject(reqId, st >= 400 && st < 600 ? st : 403)
+      })
+  } else {
+    acceptPeer()
   }
 }
 
@@ -326,18 +622,29 @@ function handleWsMsg(reqId, opcode, payloadBuf) {
   const rawData = new Uint8Array(payloadBuf.buffer, payloadBuf.byteOffset, payloadBuf.byteLength)
   let cachedText = null
   const msg = {
+    type: opcode === 2 ? 'binary' : 'text',
     rawData,
     text() {
       if (cachedText === null) cachedText = payloadBuf.toString('utf8')
       return cachedText
     },
+    json() {
+      return JSON.parse(this.text())
+    },
+    uint8Array() {
+      return rawData
+    },
     toString() {
       return this.text()
     },
   }
-  Promise.resolve(entry.hooks.message(entry.peer, msg)).catch((err) => {
-    if (typeof entry.hooks.error === 'function') entry.hooks.error(entry.peer, err)
-  })
+  Promise.resolve()
+    .then(() => entry.hooks.message(entry.peer, msg))
+    .catch((err) => {
+      if (typeof entry.hooks.error === 'function') {
+        Promise.resolve().then(() => entry.hooks.error(entry.peer, err)).catch(() => {})
+      }
+    })
 }
 
 function handleWsClose(reqId, code) {
@@ -345,98 +652,177 @@ function handleWsClose(reqId, code) {
   if (!entry) return
   wsPeers.delete(reqId)
   if (typeof entry.hooks.close === 'function') {
-    Promise.resolve(entry.hooks.close(entry.peer, { code })).catch(() => {})
+    Promise.resolve()
+      .then(() => entry.hooks.close(entry.peer, { code }))
+      .catch(() => {})
   }
 }
 
-let rxBuf = Buffer.alloc(0)
+// O(n) segmented RX buffer queue — avoids O(n^2) Buffer.concat on large bodies!
+class RxQueue {
+  constructor() {
+    this.chunks = []
+    this.headOff = 0
+    this.total = 0
+  }
+  push(chunk) {
+    if (!chunk || chunk.length === 0) return
+    this.chunks.push(chunk)
+    this.total += chunk.length
+  }
+  peekBytes(n) {
+    const first = this.chunks[0]
+    if (first && first.length - this.headOff >= n) {
+      return { buf: first, off: this.headOff }
+    }
+    const merged = Buffer.allocUnsafe(n)
+    let copied = 0
+    let ci = 0
+    let off = this.headOff
+    while (copied < n) {
+      const c = this.chunks[ci]
+      const take = Math.min(c.length - off, n - copied)
+      c.copy(merged, copied, off, off + take)
+      copied += take
+      ci += 1
+      off = 0
+    }
+    return { buf: merged, off: 0 }
+  }
+  consume(n) {
+    this.total -= n
+    let rem = n
+    while (rem > 0 && this.chunks.length > 0) {
+      const first = this.chunks[0]
+      const avail = first.length - this.headOff
+      if (rem < avail) {
+        this.headOff += rem
+        return
+      }
+      rem -= avail
+      this.chunks.shift()
+      this.headOff = 0
+    }
+  }
+  takeBuffer(n) {
+    if (n === 0) return null
+    const first = this.chunks[0]
+    if (first && first.length - this.headOff >= n) {
+      const slice = Buffer.from(first.subarray(this.headOff, this.headOff + n))
+      this.consume(n)
+      return slice
+    }
+    const out = Buffer.allocUnsafe(n)
+    let copied = 0
+    while (copied < n) {
+      const c = this.chunks[0]
+      const avail = c.length - this.headOff
+      const take = Math.min(avail, n - copied)
+      c.copy(out, copied, this.headOff, this.headOff + take)
+      copied += take
+      this.total -= take
+      if (take < avail) {
+        this.headOff += take
+      } else {
+        this.chunks.shift()
+        this.headOff = 0
+      }
+    }
+    return out
+  }
+  takeString(n) {
+    if (n === 0) return ''
+    const first = this.chunks[0]
+    if (first && first.length - this.headOff >= n) {
+      const s = first.toString('utf8', this.headOff, this.headOff + n)
+      this.consume(n)
+      return s
+    }
+    const b = this.takeBuffer(n)
+    return b ? b.toString('utf8') : ''
+  }
+}
+
+const rxq = new RxQueue()
 
 socket.on('data', (chunk) => {
-  rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk])
-  let offset = 0
-  const total = rxBuf.length
+  rxq.push(chunk)
   socket.cork()
   try {
-    while (total - offset >= 5) {
-      const kind = rxBuf[offset]
+    while (rxq.total >= 5) {
+      const hdr5 = rxq.peekBytes(5)
+      const kind = hdr5.buf[hdr5.off]
       if (kind === 1 || kind === 2) {
-        // B2W_HTTP (1) or B2W_PROXY (2): [kind:1][reqId:4][method:1][targetLen:4][hdrLen:4][bodyLen:4]
-        if (total - offset < 18) break
-        const reqId = rxBuf.readUInt32LE(offset + 1)
-        const methodCode = rxBuf[offset + 5]
-        const targetLen = rxBuf.readUInt32LE(offset + 6)
-        const headersLen = rxBuf.readUInt32LE(offset + 10)
-        const bodyLen = rxBuf.readUInt32LE(offset + 14)
+        if (rxq.total < 18) break
+        const h = rxq.peekBytes(18)
+        const reqId = h.buf.readUInt32LE(h.off + 1)
+        const methodCode = h.buf[h.off + 5]
+        const targetLen = h.buf.readUInt32LE(h.off + 6)
+        const headersLen = h.buf.readUInt32LE(h.off + 10)
+        const bodyLen = h.buf.readUInt32LE(h.off + 14)
         const frameLen = 18 + targetLen + headersLen + bodyLen
-        if (total - offset < frameLen) break
+        if (rxq.total < frameLen) break
 
-        const p0 = offset + 18
-        const p1 = p0 + targetLen
-        const p2 = p1 + headersLen
-        const p3 = p2 + bodyLen
-
+        rxq.consume(18)
         const method = METHODS[methodCode] || 'GET'
-        const target = rxBuf.toString('utf8', p0, p1)
-        const rawHeaders = headersLen > 0 ? rxBuf.toString('utf8', p1, p2) : ''
-        const bodyBuf = bodyLen > 0 ? Buffer.from(rxBuf.subarray(p2, p3)) : null
+        const target = rxq.takeString(targetLen)
+        const rawHeaders = rxq.takeString(headersLen)
+        const bodyBuf = rxq.takeBuffer(bodyLen)
 
-        offset = p3
         if (kind === 1) {
           handleHttpRequest(reqId, method, target, rawHeaders, bodyBuf)
         } else {
           handleProxyRequest(reqId, method, target, rawHeaders, bodyBuf)
         }
       } else if (kind === 5) {
-        // B2W_WS_OPEN: [5][reqId:4][targetLen:4][hdrLen:4][target][hdrs]
-        if (total - offset < 13) break
-        const reqId = rxBuf.readUInt32LE(offset + 1)
-        const targetLen = rxBuf.readUInt32LE(offset + 5)
-        const headersLen = rxBuf.readUInt32LE(offset + 9)
+        if (rxq.total < 13) break
+        const h = rxq.peekBytes(13)
+        const reqId = h.buf.readUInt32LE(h.off + 1)
+        const targetLen = h.buf.readUInt32LE(h.off + 5)
+        const headersLen = h.buf.readUInt32LE(h.off + 9)
         const frameLen = 13 + targetLen + headersLen
-        if (total - offset < frameLen) break
-        const p0 = offset + 13
-        const p1 = p0 + targetLen
-        const p2 = p1 + headersLen
-        const target = rxBuf.toString('utf8', p0, p1)
-        const rawHeaders = headersLen > 0 ? rxBuf.toString('utf8', p1, p2) : ''
-        offset = p2
+        if (rxq.total < frameLen) break
+        rxq.consume(13)
+        const target = rxq.takeString(targetLen)
+        const rawHeaders = rxq.takeString(headersLen)
         handleWsOpen(reqId, target, rawHeaders)
       } else if (kind === 6) {
-        // B2W_WS_MSG: [6][reqId:4][opcode:1][len:4][payload]
-        if (total - offset < 10) break
-        const reqId = rxBuf.readUInt32LE(offset + 1)
-        const opcode = rxBuf[offset + 5]
-        const len = rxBuf.readUInt32LE(offset + 6)
+        if (rxq.total < 10) break
+        const h = rxq.peekBytes(10)
+        const reqId = h.buf.readUInt32LE(h.off + 1)
+        const opcode = h.buf[h.off + 5]
+        const len = h.buf.readUInt32LE(h.off + 6)
         const frameLen = 10 + len
-        if (total - offset < frameLen) break
-        const payload = Buffer.from(rxBuf.subarray(offset + 10, offset + frameLen))
-        offset += frameLen
+        if (rxq.total < frameLen) break
+        rxq.consume(10)
+        const payload = rxq.takeBuffer(len) || Buffer.alloc(0)
         handleWsMsg(reqId, opcode, payload)
       } else if (kind === 7) {
-        // B2W_WS_CLOSE: [7][reqId:4][code:2]
-        if (total - offset < 7) break
-        const reqId = rxBuf.readUInt32LE(offset + 1)
-        const code = rxBuf.readUInt16LE(offset + 5)
-        offset += 7
+        if (rxq.total < 7) break
+        const h = rxq.peekBytes(7)
+        const reqId = h.buf.readUInt32LE(h.off + 1)
+        const code = h.buf.readUInt16LE(h.off + 5)
+        rxq.consume(7)
         handleWsClose(reqId, code)
+      } else if (kind === 8) {
+        const reqId = hdr5.buf.readUInt32LE(hdr5.off + 1)
+        rxq.consume(5)
+        handleCancel(reqId)
       } else {
-        // Protocol desync
-        offset = total
-        break
+        // Protocol desync: exit non-zero so Bloodlet supervisor respawns cleanly
+        process.stderr.write('bloodlet-worker: unknown IPC frame kind ' + kind + '\\n')
+        process.exit(1)
       }
     }
   } finally {
     socket.uncork()
   }
-
-  if (offset === total) {
-    rxBuf = Buffer.alloc(0)
-  } else if (offset > 0) {
-    rxBuf = rxBuf.subarray(offset)
-  }
 })
 
-async function gracefulExit(code) {
+let _exiting = false
+async function finishGracefulExit(code) {
+  if (_exiting) return
+  _exiting = true
   try {
     if (typeof shutdownRuntime === 'function') await shutdownRuntime()
   } catch {}
@@ -444,11 +830,21 @@ async function gracefulExit(code) {
   process.exit(code)
 }
 
-socket.on('close', () => { gracefulExit(0) })
-socket.on('error', () => { gracefulExit(1) })
+function beginGracefulExit(code) {
+  shuttingDown = true
+  if (inFlight === 0) {
+    finishGracefulExit(code)
+    return
+  }
+  const timer = setTimeout(() => finishGracefulExit(code), 3000)
+  timer.unref()
+}
+
+socket.on('close', () => { finishGracefulExit(0) })
+socket.on('error', () => { finishGracefulExit(1) })
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => { gracefulExit(0) })
+  process.on(sig, () => { beginGracefulExit(0) })
 }
 `
 }

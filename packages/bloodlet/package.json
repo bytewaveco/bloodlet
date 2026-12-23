@@ -10,11 +10,21 @@
     "directory": "packages/bloodlet"
   },
   "exports": {
-    ".": "./src/index.ts",
-    "./runtime": "./src/runtime.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "pnpm build"
   },
   "files": [
-    "src",
+    "dist",
     "blood/package.blood",
     "blood/package.lock",
     "blood/src",
@@ -29,5 +39,10 @@
   },
   "peerDependencies": {
     "nuxt": "^5.0.0-alpha.0"
+  },
+  "devDependencies": {
+    "@nuxt/schema": "5.0.0-alpha.0",
+    "@types/node": "^22.0.0",
+    "nuxt": "5.0.0-alpha.0"
   }
 }
